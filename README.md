@@ -1,68 +1,60 @@
 # cs2afk
 
-An experimental, local-network CS2 match-found **alert** for a phone browser.
+An experimental phone button for accepting CS2 matches over a trusted local
+network. It uses no injection, game-memory access, screen sharing or Python
+packages. The app samples part of the screen **locally in memory**; it does
+not save or transmit images. The operating system may page memory or create
+crash dumps.
 
-**Remote acceptance is disabled.** A console log entry can indicate that a
-match was found, but it does not prove that the Accept dialog is currently
-visible. The server rejects every `/api/accept` request rather than risk
-clicking something else. Return to the PC to accept. This version cannot
-confirm that a match was accepted.
+## Setup
 
-## Setup on the gaming PC
+1. Install Python 3 on the Windows gaming PC.
+2. Download the repository and run `run.bat` or `python cs2afk.py`.
+3. Keep CS2 visible and in the foreground. Windowed fullscreen / borderless
+   mode is recommended: exclusive fullscreen or overlays may prevent capture.
+4. On your phone, connected to the same trusted Wi-Fi, open the **full URL**
+   printed on the PC, including the part after `#`. Allow Python through the
+   Windows firewall on private networks if prompted.
+5. Tap **Enable sound**, keep the phone page open and awake, and queue. When
+   the app detects a candidate button, it attempts to sound/vibrate and
+   enables **ACCEPT MATCH**. Tap it to send one mouse click.
 
-1. Install Python 3 for Windows.
-2. In Steam, open CS2 **Properties > General > Launch Options** and append
-   `-condebug`, keeping any existing options. Restart CS2. This enables CS2's
-   console log; it can increase disk writes and grow the log file.
-3. Run `run.bat` or `python cs2afk.py`. The program shows the log path and
-   phone URL. It attempts to find CS2 in your Steam libraries. If the printed
-   path is wrong, run:
-   ```
-   python cs2afk.py --log "C:\path\to\Counter-Strike Global Offensive\game\csgo\console.log"
-   ```
-4. On the same trusted Wi-Fi, open the printed URL on your phone. Allow the
-   server through the Windows firewall for private networks if necessary.
-   Tap **Enable sound** and check that you hear the test beep.
-5. Keep the page in the foreground and the phone awake and audible. Queue in
-   CS2. If a matching new log entry arrives, the page displays **Possible
-   match found** and attempts to play a sound and vibrate. Go to the PC and
-   check the actual dialog immediately.
+No Steam launch options or calibration are required. The button location is
+estimated from the current CS2 window, not a fixed desktop resolution. Close
+the app window or press Ctrl+C to stop it. A new access key is generated on
+each start; use the newly printed URL after restarting.
 
-The listener only runs while the app is open. Close its window or press
-Ctrl+C to stop it. Existing log lines are ignored at startup and when a log
-is replaced, so start the app **before** queuing. If the game has already
-found a match when monitoring starts, that event will not be detected.
+## How it works
 
-## Limitations
+While a phone is connected and polling, the server samples a central part of
+the foreground CS2 window at most about once per second. It looks for a
+centered green rectangle matching the approximate size and color of the
+Accept button. The button must appear in two consecutive samples. On tap,
+the server samples again, checks the same window is still in the foreground
+and that the target belongs to that window, and sends at most one click per
+detected appearance. Pixel buffers are temporary and stay on the PC.
 
-- The signal is based on the `CheckServerReservation: 1` entry used by
-  [another CS2 project](https://github.com/zampierilucas/QOL-Scripts/blob/main/src/cs2/console_watcher.py).
-  It is not a documented dialog-visibility API and has **not been verified
-  against a live Premier queue in this app**. CS2 updates, logging changes,
-  buffering, or other reservation events can cause missed or false alerts.
-  The alert disappears after 20 seconds; this is a display timeout, **not**
-  evidence of how long the dialog stays open.
-- Valve's [match-accept UI script](https://github.com/SteamDatabase/GameTracking-CS2/blob/master/game/csgo/pak01_dir/panorama/scripts/popups/popup_accept_match.js)
-  checks readiness and submits acceptance through CS2's internal `LobbyAPI`.
-  That does not establish an external, supported API for this app to query
-  dialog visibility or submit an acceptance.
-- **Monitoring log** means the file is readable, not that `-condebug` is
-  active or that CS2 is currently writing to it. An old log can exist even
-  with logging disabled. If the path is missing or unreadable, the phone
-  reports a monitor error. Do not rely on this as the only match alert.
-- Phone browsers can suspend pages, block audio or vibration, or lose Wi-Fi.
-  The app cannot guarantee alerts when the screen is locked, the tab is
-  backgrounded, or the page is closed. No push service or screen sharing is
-  used.
-- The app does not read CS2 process memory, inject code, capture the screen,
-  or modify game files or Steam launch settings. You set the launch option
-  manually. It reads new console log entries locally and sends
-  only an event counter and monitor state to the phone.
-- It binds to all network interfaces by default and has no authentication or
-  TLS. Use it only on a trusted LAN; do not expose its port to the internet.
+**Detection is heuristic, not a guarantee.** Another green shape could be
+mistaken for the button; a CS2 update, display setting, overlay or capture
+failure could prevent detection. There remains a small race between checking
+and clicking. Do not rely on this app when an incorrect click would matter.
+A successful response means Windows received the click input, **not** that CS2
+accepted the match. Do not assume this use is permitted by any particular
+anti-cheat policy.
 
-## Development
+The phone browser can suspend the page, block audio/vibration, or lose Wi-Fi.
+Alerts are not reliable when the phone is locked, the tab is backgrounded,
+or the page is closed. Keep CS2 in the foreground and visible on the PC.
 
-`python -m unittest -v` tests the monitor using temporary synthetic logs and
-exercises the HTTP API. `python cs2afk.py --log path/to/console.log` can be
-used to test a log file without CS2. Tests do not verify real CS2 behavior.
+## Safety and development
+
+The phone URL contains a per-run secret. Anyone with it can control the
+button. The connection is plain HTTP, so only use a trusted LAN; do not
+expose the server to the internet or share the URL. The secret changes when
+the app restarts.
+
+Run `python cs2afk.py --dry-run` to test detection without sending clicks.
+`--host` and `--port` override the listen address and port (default 8777).
+`python -m unittest -v` runs the matcher and API tests using synthetic images
+and a fake mouse. The Windows capture and live CS2 behavior still require
+testing on a gaming PC.

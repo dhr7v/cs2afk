@@ -1,88 +1,198 @@
 #!/usr/bin/env python3
-"""Tests for log monitoring and the fail-closed HTTP API."""
+"""Screen matcher, click-gate and HTTP tests; no real screen capture."""
 
 import http.client
 import json
-import tempfile
 import threading
-import time
 import unittest
 from http.server import ThreadingHTTPServer
-from pathlib import Path
 
-from cs2afk import ALERT_SECONDS, Handler, LogWatcher
-
-
-def wait_for(predicate, timeout=3):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.01)
-    raise AssertionError("timed out waiting for monitor")
+from cs2afk import Handler, MAX_SAMPLE_AGE, VisualGate
+from windows_capture import Target, WindowsCapture, find_button
 
 
-class MonitorTests(unittest.TestCase):
+class FakeCapture:
+    dry_run = False
+
+    def __init__(self):
+        self.target = None
+        self.clicks = []
+        self.probes = 0
+        self.error = None
+
+    def probe(self):
+        self.probes += 1
+        if self.error:
+            raise RuntimeError(self.error)
+        return self.target
+
+    def click(self, target):
+        self.clicks.append(target)
+
+
+def sample(gate):
+    gate.last_sample = None
+    return gate.snapshot()
+
+
+def image(width, height, rectangles):
+    pixels = bytearray(width * height * 4)
+    for left, top, rect_width, rect_height, color in rectangles:
+        row = bytes(color) * rect_width
+        for y in range(top, top + rect_height):
+            start = (y * width + left) * 4
+            pixels[start:start + len(row)] = row
+    return pixels
+
+
+class MatcherTests(unittest.TestCase):
+    def test_detects_centered_green_button(self):
+        pixels = image(600, 500, [(210, 180, 180, 48, (81, 182, 53, 255))])
+        x, y = find_button(pixels, 600, 500, 4)
+        self.assertAlmostEqual(x, 300, delta=4)
+        self.assertAlmostEqual(y, 204, delta=4)
+
+    def test_detects_button_with_dark_text_gaps(self):
+        pixels = image(600, 500, [
+            (210, 180, 180, 48, (81, 182, 53, 255)),
+            (240, 190, 25, 28, (8, 59, 18, 255)),
+            (280, 190, 25, 28, (8, 59, 18, 255)),
+            (320, 190, 25, 28, (8, 59, 18, 255)),
+        ])
+        self.assertIsNotNone(find_button(pixels, 600, 500, 4))
+
+    def test_rejects_non_green_off_center_or_non_button_regions(self):
+        cases = [
+            [(210, 180, 180, 48, (81, 100, 53, 255))],
+            [(0, 180, 100, 40, (81, 182, 53, 255))],
+            [(250, 150, 100, 100, (81, 182, 53, 255))],
+            [],
+        ]
+        for rectangles in cases:
+            with self.subTest(rectangles=rectangles):
+                self.assertIsNone(find_button(image(600, 500, rectangles), 600, 500, 4))
+
+
+class GateTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.log = Path(self.tmp.name) / "console.log"
-        self.log.write_bytes(b"[Client] CheckServerReservation: 1 @ =[A:1:OLD:1]\n")
-        self.watcher = LogWatcher(self.log, poll_interval=0.01)
-        self.watcher.start()
-        self.addCleanup(self.tmp.cleanup)
-        self.addCleanup(self.watcher.stop)
-        wait_for(lambda: self.watcher.snapshot()["monitor"] == "watching")
+        self.backend = FakeCapture()
+        self.gate = VisualGate(self.backend)
+        self.target = Target(123, 960, 450)
 
-    def append(self, data):
-        with self.log.open("ab") as stream:
-            stream.write(data)
+    def ready(self):
+        self.backend.target = self.target
+        self.assertFalse(sample(self.gate)["can_accept"])
+        state = sample(self.gate)
+        self.assertTrue(state["can_accept"])
+        return state["event_id"]
 
-    def test_only_new_complete_events_are_reported_and_deduplicated(self):
-        self.assertEqual(self.watcher.snapshot()["event_id"], 0)
-        self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:NEW")
-        time.sleep(0.05)
-        self.assertEqual(self.watcher.snapshot()["event_id"], 0)
-        self.append(b":1]\n[Client] CheckServerReservation: 2 @ =[A:1:NEW:1]\n")
-        wait_for(lambda: self.watcher.snapshot()["event_id"] == 1)
-        self.assertTrue(self.watcher.snapshot()["alert_active"])
-        self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:NEW:1]\n")
-        time.sleep(0.05)
-        self.assertEqual(self.watcher.snapshot()["event_id"], 1)
-        self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:OTHER:1]\n")
-        wait_for(lambda: self.watcher.snapshot()["event_id"] == 2)
+    def test_requires_two_stable_observations_and_only_one_click(self):
+        event = self.ready()
+        self.assertFalse(self.gate.accept(event))
+        self.assertEqual(self.backend.clicks, [self.target])
+        self.assertFalse(sample(self.gate)["can_accept"])
+        with self.assertRaises(ValueError):
+            self.gate.accept(event)
+        self.assertEqual(self.backend.clicks, [self.target])
 
-    def test_alert_expires_without_claiming_dialog_state(self):
-        self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:NEW:1]\n")
-        wait_for(lambda: self.watcher.snapshot()["alert_active"])
-        with self.watcher.lock:
-            self.watcher.event_at = time.monotonic() - ALERT_SECONDS
-        self.assertFalse(self.watcher.snapshot()["alert_active"])
+    def test_click_rechecks_target_and_foreground(self):
+        event = self.ready()
+        self.backend.target = None
+        with self.assertRaises(ValueError):
+            self.gate.accept(event)
+        self.assertEqual(self.backend.clicks, [])
 
-    def test_missing_and_replaced_log_clears_alert_and_ignores_old_contents(self):
-        self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:NEW:1]\n")
-        wait_for(lambda: self.watcher.snapshot()["alert_active"])
-        self.log.unlink()
-        wait_for(lambda: self.watcher.snapshot()["monitor"] == "missing")
-        self.assertFalse(self.watcher.snapshot()["alert_active"])
-        self.log.write_bytes(b"[Client] CheckServerReservation: 1 @ =[A:1:STALE:1]\n")
-        wait_for(lambda: self.watcher.snapshot()["monitor"] == "watching")
-        self.assertEqual(self.watcher.snapshot()["event_id"], 1)
-        self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:AFTER:1]\n")
-        wait_for(lambda: self.watcher.snapshot()["event_id"] == 2)
+    def test_moved_target_expired_event_and_stale_sample_rejected(self):
+        event = self.ready()
+        with self.assertRaises(ValueError):
+            self.gate.accept(event + 1)
+        self.gate.last_sample -= MAX_SAMPLE_AGE + 1
+        with self.assertRaises(ValueError):
+            self.gate.accept(event)
+        self.gate.last_sample = None
+        sample(self.gate)
+        self.backend.target = Target(123, 1040, 450)
+        with self.assertRaises(ValueError):
+            self.gate.accept(event)
+        self.assertEqual(self.backend.clicks, [])
 
-    def test_truncation_clears_current_alert(self):
-        self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:NEW:1]\n")
-        wait_for(lambda: self.watcher.snapshot()["alert_active"])
-        self.log.write_bytes(b"")
-        wait_for(lambda: not self.watcher.snapshot()["alert_active"])
-        self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:AGAIN:1]\n")
-        wait_for(lambda: self.watcher.snapshot()["event_id"] == 2)
+    def test_disappearance_rearms_for_a_new_button(self):
+        event = self.ready()
+        self.gate.accept(event)
+        self.backend.target = None
+        sample(self.gate)
+        sample(self.gate)
+        self.backend.target = self.target
+        self.assertFalse(sample(self.gate)["can_accept"])
+        state = sample(self.gate)
+        self.assertTrue(state["can_accept"])
+        self.assertGreater(state["event_id"], event)
+
+    def test_capture_error_is_reported_and_blocks_click(self):
+        event = self.ready()
+        self.backend.error = "capture failed"
+        state = sample(self.gate)
+        self.assertEqual(state["error"], "capture failed")
+        self.assertFalse(state["can_accept"])
+        with self.assertRaises(ValueError):
+            self.gate.accept(event)
 
 
-class HTTPTests(MonitorTests):
+class WindowsInputTests(unittest.TestCase):
+    class FakeUser:
+        def __init__(self):
+            self.foreground = 123
+            self.point_window = 123
+            self.sent = []
+
+        def GetForegroundWindow(self):
+            return self.foreground
+
+        def WindowFromPoint(self, point):
+            return self.point_window
+
+        def GetAncestor(self, window, kind):
+            return window
+
+        def SetCursorPos(self, x, y):
+            return 1
+
+        def SendInput(self, count, inputs, size):
+            self.sent.append(count)
+            return count
+
     def setUp(self):
-        super().setUp()
-        Handler.watcher = self.watcher
+        self.capture = WindowsCapture.__new__(WindowsCapture)
+        self.capture.user = self.FakeUser()
+        self.capture.dry_run = False
+        self.target = Target(123, 960, 450)
+
+    def test_sends_click_only_on_foreground_game(self):
+        self.capture.click(self.target)
+        self.assertEqual(self.capture.user.sent, [2])
+
+    def test_rejects_lost_focus_or_covering_window(self):
+        self.capture.user.foreground = 456
+        with self.assertRaises(RuntimeError):
+            self.capture.click(self.target)
+        self.capture.user.foreground = 123
+        self.capture.user.point_window = 456
+        with self.assertRaises(RuntimeError):
+            self.capture.click(self.target)
+        self.assertEqual(self.capture.user.sent, [])
+
+    def test_dry_run_never_sends_input(self):
+        self.capture.dry_run = True
+        self.capture.click(self.target)
+        self.assertEqual(self.capture.user.sent, [])
+
+
+class HTTPTests(unittest.TestCase):
+    def setUp(self):
+        self.backend = FakeCapture()
+        self.gate = VisualGate(self.backend)
+        Handler.gate = self.gate
+        Handler.key = "test-key"
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever)
         self.thread.start()
@@ -93,36 +203,42 @@ class HTTPTests(MonitorTests):
         self.thread.join()
         self.server.server_close()
 
-    def request(self, method, path):
+    def request(self, method, path, key=None, body=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+        headers = {"X-CS2AFK-Key": key} if key else {}
         try:
-            conn.request(method, path)
+            conn.request(method, path, body=body, headers=headers)
             response = conn.getresponse()
             return response.status, response.read()
         finally:
             conn.close()
 
-    def test_page_and_status(self):
+    def test_unauthorized_requests_cannot_probe_or_click(self):
+        self.assertEqual(self.request("GET", "/api/status")[0], 401)
+        self.assertEqual(self.request("POST", "/api/accept", body='{"event_id":1}')[0], 401)
+        self.assertEqual(self.backend.probes, 0)
+        self.assertEqual(self.backend.clicks, [])
+
+    def test_page_and_authorized_click(self):
         status, page = self.request("GET", "/")
         self.assertEqual(status, 200)
-        self.assertIn(b"Remote clicking is disabled", page)
-        status, body = self.request("GET", "/api/status")
+        self.assertIn(b"ACCEPT MATCH", page)
+        self.backend.target = Target(123, 960, 450)
+        self.assertFalse(sample(self.gate)["can_accept"])
+        event = sample(self.gate)["event_id"]
+        status, body = self.request("POST", "/api/accept", "test-key",
+                                    json.dumps({"event_id": event}))
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["monitor"], "watching")
-        self.assertFalse(json.loads(body)["can_accept"])
-        self.assertEqual(json.loads(body)["monitor_id"], self.watcher.monitor_id)
+        self.assertTrue(json.loads(body)["ok"])
+        self.assertEqual(self.backend.clicks, [self.backend.target])
+        self.assertEqual(self.request("POST", "/api/accept", "test-key",
+                                      json.dumps({"event_id": event}))[0], 409)
 
-    def test_monitor_identity_changes_on_restart(self):
-        other = LogWatcher(self.log)
-        self.assertNotEqual(self.watcher.snapshot()["monitor_id"], other.snapshot()["monitor_id"])
-
-    def test_accept_is_rejected_even_after_a_match_event(self):
-        self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:NEW:1]\n")
-        wait_for(lambda: self.watcher.snapshot()["alert_active"])
-        status, body = self.request("POST", "/api/accept")
-        self.assertEqual(status, 409)
-        self.assertFalse(json.loads(body)["ok"])
-        self.assertFalse(json.loads(self.request("GET", "/api/status")[1])["can_accept"])
+    def test_click_without_ready_state_and_invalid_body_are_rejected(self):
+        self.assertEqual(self.request("POST", "/api/accept", "test-key", "{}")[0], 400)
+        self.assertEqual(self.request("POST", "/api/accept", "test-key",
+                                      '{"event_id":1}')[0], 409)
+        self.assertEqual(self.backend.clicks, [])
 
 
 if __name__ == "__main__":

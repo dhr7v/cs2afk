@@ -1,226 +1,190 @@
 #!/usr/bin/env python3
-"""CS2 match-found log alerts on a local phone browser.
-
-Remote clicking is disabled: a reservation log entry does not prove that the
-accept dialog is still visible.
-"""
+"""Local phone control for a CS2 match-ready button."""
 
 import argparse
 import json
-import os
-import re
 import secrets
+import socket
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
-VERSION = "1.1.0"
+from windows_capture import WindowsCapture
+
+VERSION = "2.0.0"
 DEFAULT_PORT = 8777
-MATCH_FOUND_RE = re.compile(rb"\[Client\] CheckServerReservation: 1 @ (=\[[^\]\r\n]+\])")
-ALERT_SECONDS = 20
-
-def default_log_path():
-    """Find a CS2 installation in the default or a registered Steam library."""
-    roots = []
-    if sys.platform == "win32":
-        import winreg
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
-                roots.append(Path(winreg.QueryValueEx(key, "SteamPath")[0]))
-        except OSError:
-            pass
-    roots.append(Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / "Steam")
-    for steam in roots:
-        libraries = [steam]
-        try:
-            vdf = (steam / "steamapps" / "libraryfolders.vdf").read_text(
-                encoding="utf-8", errors="replace"
-            )
-            libraries.extend(Path(p.replace("\\\\", "\\")) for p in
-                             re.findall(r'"\s*path\s*"\s*"([^"]+)"', vdf))
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            print(f"[!] Cannot read Steam libraries: {exc}", file=sys.stderr)
-        for library in libraries:
-            game = library / "steamapps" / "common" / "Counter-Strike Global Offensive"
-            if game.is_dir():
-                return game / "game" / "csgo" / "console.log"
-    return roots[0] / "steamapps" / "common" / "Counter-Strike Global Offensive" / "game" / "csgo" / "console.log"
+MIN_SAMPLE_INTERVAL = 0.75
+MAX_SAMPLE_AGE = 2.5
 
 
-class LogWatcher:
-    """Watch only newly appended log lines, without exposing log contents."""
+class UnavailableCapture:
+    dry_run = False
 
-    def __init__(self, path, poll_interval=0.25):
-        self.path = Path(path)
-        self.poll_interval = poll_interval
+    def probe(self):
+        raise RuntimeError("Screen detection requires Windows.")
+
+    def click(self, target):
+        raise RuntimeError("Screen detection requires Windows.")
+
+
+def same_target(a, b):
+    return (a is not None and b is not None and a.window == b.window
+            and abs(a.x - b.x) <= 20 and abs(a.y - b.y) <= 20)
+
+
+class VisualGate:
+    """Require two stable observations and recheck before each single click."""
+
+    def __init__(self, backend):
+        self.backend = backend
         self.lock = threading.Lock()
-        self.stop_event = threading.Event()
-        self.thread = None
-        self.health = "starting"
         self.monitor_id = secrets.token_hex(8)
         self.event_id = 0
-        self.event_at = None
-        self.last_session = None
+        self.last_sample = None
+        self.target = None
+        self.confirmations = 0
+        self.absent_samples = 0
+        self.ready = False
+        self.consumed = False
+        self.error = None
 
-    def start(self):
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
-
-    def stop(self):
-        self.stop_event.set()
-        if self.thread:
-            self.thread.join()
+    def _sample(self, force=False):
+        now = time.monotonic()
+        if not force and self.last_sample is not None and now - self.last_sample < MIN_SAMPLE_INTERVAL:
+            return
+        self.last_sample = now
+        try:
+            target = self.backend.probe()
+        except (OSError, RuntimeError) as exc:
+            self.error = str(exc)
+            self.target = None
+            self.confirmations = 0
+            self.ready = False
+            self.absent_samples = 0
+            return
+        self.error = None
+        if target is None:
+            self.target = None
+            self.confirmations = 0
+            self.ready = False
+            self.absent_samples += 1
+            if self.absent_samples >= 2:
+                self.consumed = False
+            return
+        self.absent_samples = 0
+        if self.consumed:
+            self.target = target
+            self.ready = False
+            return
+        if same_target(self.target, target):
+            self.confirmations += 1
+        else:
+            self.confirmations = 1
+            self.ready = False
+        self.target = target
+        if self.confirmations >= 2 and not self.ready:
+            self.event_id += 1
+            self.ready = True
 
     def snapshot(self):
         with self.lock:
+            self._sample()
             return {
-                "monitor": self.health,
+                "monitor": "error" if self.error else "watching",
+                "error": self.error,
                 "monitor_id": self.monitor_id,
                 "event_id": self.event_id,
-                "alert_active": (self.health == "watching" and self.event_at is not None
-                                 and time.monotonic() - self.event_at < ALERT_SECONDS),
+                "can_accept": self.ready,
+                "dry_run": self.backend.dry_run,
             }
 
-    def _health(self, health):
+    def accept(self, event_id):
         with self.lock:
-            self.health = health
-            if health != "watching":
-                self.event_at = None
+            if (not self.ready or self.event_id != event_id or self.last_sample is None
+                    or time.monotonic() - self.last_sample > MAX_SAMPLE_AGE):
+                raise ValueError("The detected button is no longer available.")
+            previous = self.target
+            self._sample(force=True)
+            if self.error:
+                raise RuntimeError(self.error)
+            if not self.ready or not same_target(previous, self.target) or self.event_id != event_id:
+                raise ValueError("The button could not be verified again.")
+            self.consumed = True
+            self.ready = False
+            try:
+                self.backend.click(self.target)
+            except (OSError, RuntimeError):
+                self.target = None
+                self.confirmations = 0
+                raise
+            return self.backend.dry_run
 
-    def _line(self, line):
-        match = MATCH_FOUND_RE.search(line)
-        if not match:
-            return
-        with self.lock:
-            session = match.group(1)
-            if session != self.last_session:
-                self.last_session = session
-                self.event_id += 1
-                self.event_at = time.monotonic()
-                print("[match] Possible match found; return to the PC to accept.", flush=True)
-
-    def _run(self):
-        stream = None
-        identity = None
-        pending = b""
-        try:
-            while not self.stop_event.is_set():
-                try:
-                    stat = self.path.stat()
-                    current_identity = (stat.st_dev, stat.st_ino)
-                    if stream is None or current_identity != identity or stat.st_size < stream.tell():
-                        if stream:
-                            stream.close()
-                        stream = self.path.open("rb")
-                        identity = current_identity
-                        # Ignore existing and rotated contents; they may be stale.
-                        stream.seek(0, os.SEEK_END)
-                        pending = b""
-                        with self.lock:
-                            self.event_at = None
-                            self.last_session = None
-                    self._health("watching")
-                    data = stream.read(65536)
-                    if data:
-                        lines = (pending + data).split(b"\n")
-                        pending = lines.pop()[-8192:]
-                        for line in lines:
-                            self._line(line)
-                        continue
-                except FileNotFoundError:
-                    self._health("missing")
-                    if stream:
-                        stream.close()
-                        stream = None
-                except OSError as exc:
-                    self._health("error")
-                    print(f"[!] Cannot monitor CS2 log: {exc}", file=sys.stderr, flush=True)
-                    if stream:
-                        stream.close()
-                        stream = None
-                    self.stop_event.wait(2)
-                    continue
-                self.stop_event.wait(self.poll_interval)
-        finally:
-            if stream:
-                stream.close()
-            self._health("stopped")
-
-
-# --------------------------------------------------------------------------
-# Web page (mobile-first, no external assets)
-# --------------------------------------------------------------------------
 
 PAGE = """<!DOCTYPE html>
-<html lang="en">
-<head>
+<html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>cs2afk</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; touch-action: manipulation; }
-  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,sans-serif;
          background:#10151c; color:#e8eef5; min-height:100vh; display:flex;
          flex-direction:column; align-items:center; padding:24px 16px; gap:20px; }
-  h1 { font-size:20px; letter-spacing:2px; margin:8px 0 0; font-weight:700; }
+  h1 { font-size:20px; letter-spacing:2px; margin:8px 0 0; }
   .pill { padding:6px 14px; border-radius:999px; font-size:13px; font-weight:600; }
-  .on  { background:#173b22; color:#5ee08a; border:1px solid #2c7a47; }
+  .on { background:#173b22; color:#5ee08a; border:1px solid #2c7a47; }
   .off { background:#3b1d1d; color:#ff8585; border:1px solid #7a2c2c; }
-  #alert { width:100%; max-width:420px; padding:32px 20px; font-size:22px;
-           text-align:center; font-weight:700; border-radius:16px;
-           background:#1c2632; border:1px solid #2d3c4d; }
+  #alert, .card, .row { width:100%; max-width:420px; }
+  #alert { padding:24px 20px; font-size:20px; text-align:center; font-weight:700;
+           border-radius:16px; background:#1c2632; border:1px solid #2d3c4d; }
   #alert.found { background:#795600; border-color:#ffcf56; color:#fff5d5; }
-  .row { display:flex; gap:12px; width:100%; max-width:420px; }
-  .btn { flex:1; padding:14px; font-size:15px; font-weight:600; color:#e8eef5;
-         background:#1c2632; border:1px solid #2d3c4d; border-radius:12px; }
-  .btn:active { transform:scale(.97); }
-  .card { width:100%; max-width:420px; background:#161e28; border:1px solid #263343;
-          border-radius:12px; padding:14px 16px; font-size:13px; line-height:1.7; }
-  .card b { color:#9fc7ff; }
-</style>
-</head>
+  button { border-radius:12px; cursor:pointer; font-weight:700; }
+  #accept { width:100%; max-width:420px; padding:32px 12px; font-size:24px;
+            color:#08130b; background:#5ee08a; border:0; }
+  #accept:disabled { filter:grayscale(1) brightness(.6); }
+  .btn { width:100%; padding:14px; font-size:15px; color:#e8eef5;
+         background:#1c2632; border:1px solid #2d3c4d; }
+  .card { background:#161e28; border:1px solid #263343; border-radius:12px;
+          padding:14px 16px; font-size:13px; line-height:1.6; }
+</style></head>
 <body>
-  <h1>CS2AFK</h1>
-  <div id="pill" class="pill off">CONNECTING</div>
-  <div id="alert" role="status" aria-live="polite">Connecting...</div>
-
-  <div class="row">
-    <button class="btn" id="sound">Enable sound</button>
-  </div>
-  <div class="card">
-    Keep this page open and your phone awake. Sound requires a tap and may be
-    silenced by your phone or browser. A log event is not proof the dialog
-    is still visible; return to the PC to accept.
-  </div>
-  <div class="card">
-    <b>Remote clicking is disabled.</b> The game log cannot confirm that the
-    Accept dialog remains visible. This app does not confirm match acceptance.
-  </div>
-  <div class="card" id="info"></div>
-
+<h1>CS2AFK</h1>
+<div id="pill" class="pill off">CONNECTING</div>
+<div id="alert" role="status" aria-live="polite">Connecting...</div>
+<button id="accept" disabled>ACCEPT MATCH</button>
+<div class="row"><button class="btn" id="sound">Enable sound</button></div>
+<div class="card">Keep this page open, your phone awake and CS2 in the foreground.
+The app samples part of the screen locally; images are not sent or saved.
+Detection is approximate and a click does not confirm acceptance.</div>
+<div class="card" id="info"></div>
 <script>
 const $ = id => document.getElementById(id);
-
+let key = location.hash.slice(1);
+if (key) {
+  sessionStorage.setItem('cs2afk-key', key);
+  history.replaceState(null, '', location.pathname);
+} else {
+  key = sessionStorage.getItem('cs2afk-key') || '';
+}
 let audio;
 let seenEvent = '';
-let alerting = false;
+let currentEvent = null;
+let posting = false;
+let hasAccepted = false;
+let dryRunResult = false;
+let message = '';
 
 function beep() {
   if (!audio || audio.state !== 'running') return;
-  const osc = audio.createOscillator();
-  const gain = audio.createGain();
+  const osc = audio.createOscillator(), gain = audio.createGain();
   osc.frequency.value = 880;
   gain.gain.value = 0.15;
   osc.connect(gain).connect(audio.destination);
   osc.start();
   osc.stop(audio.currentTime + 0.5);
 }
-
 $('sound').onclick = async () => {
   try {
     const Audio = window.AudioContext || window.webkitAudioContext;
@@ -230,137 +194,179 @@ $('sound').onclick = async () => {
     if (audio.state !== 'running') throw new Error('Audio is blocked');
     $('sound').textContent = 'Sound enabled';
     beep();
-  } catch (e) {
-    $('info').textContent = 'Could not enable sound: ' + e.message;
-  }
+  } catch (e) { $('info').textContent = 'Could not enable sound: ' + e.message; }
 };
 
-async function refresh() {
+async function request(path, options = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 3000);
   try {
-    const response = await fetch('/api/status', {cache: 'no-store', signal: controller.signal});
-    if (!response.ok) throw new Error('Status request failed');
-    const s = await response.json();
-    $('pill').textContent = s.monitor === 'watching' ? 'MONITORING LOG' : 'MONITOR ' + s.monitor.toUpperCase();
+    const response = await fetch(path, {...options, cache:'no-store',
+      headers:{'X-CS2AFK-Key':key, ...(options.headers || {})}, signal:controller.signal});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'Request failed');
+    return result;
+  } finally { clearTimeout(timer); }
+}
+
+$('accept').onclick = async () => {
+  if (posting || currentEvent === null) return;
+  posting = true;
+  $('accept').disabled = true;
+  try {
+    const result = await request('/api/accept', {method:'POST',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify({event_id:currentEvent})});
+    hasAccepted = true;
+    dryRunResult = result.dry_run;
+    message = result.dry_run
+      ? 'Dry run: no click sent.' : 'Click sent. CS2 acceptance is not confirmed.';
+    $('info').textContent = message;
+  } catch (e) { message = e.message; $('info').textContent = message; }
+  finally { posting = false; }
+};
+
+async function refresh() {
+  try {
+    const s = await request('/api/status');
+    $('pill').textContent = s.monitor === 'watching' ? 'MONITORING' : 'MONITOR ERROR';
     $('pill').className = 'pill ' + (s.monitor === 'watching' ? 'on' : 'off');
-    alerting = s.alert_active;
-    $('alert').className = alerting ? 'found' : '';
-    $('alert').textContent = alerting ? 'Possible match found — return to PC!' : 'Waiting for a match event';
-    $('info').textContent = s.monitor === 'watching'
-      ? 'Watching for new log entries. This does not verify that CS2 logging is enabled.'
-      : 'Log unavailable. Check -condebug and the log path shown on the PC.';
     const eventKey = s.monitor_id + ':' + s.event_id;
-    if (alerting && eventKey !== seenEvent) {
+    if (s.can_accept && eventKey !== seenEvent) {
       seenEvent = eventKey;
+      hasAccepted = false;
+      message = '';
       beep();
       if (navigator.vibrate) navigator.vibrate([300, 150, 300]);
     }
+    currentEvent = s.can_accept ? s.event_id : null;
+    $('accept').disabled = !s.can_accept || posting;
+    $('alert').className = s.can_accept ? 'found' : '';
+    $('alert').textContent = s.error ? 'Screen monitor unavailable' :
+      s.can_accept ? 'Possible match found!' :
+      (hasAccepted ? (dryRunResult ? 'Dry run complete' : 'Click sent — check CS2') :
+      'Waiting for an Accept button');
+    if (s.error) $('info').textContent = s.error;
+    else if (!posting) $('info').textContent = message || (s.dry_run
+      ? 'Dry run: no clicks will be sent.' : 'CS2 must be visible and in the foreground.');
   } catch (e) {
-    alerting = false;
-    $('pill').textContent = 'SERVER UNREACHABLE';
+    currentEvent = null;
+    $('accept').disabled = true;
+    $('pill').textContent = 'DISCONNECTED';
     $('pill').className = 'pill off';
     $('alert').className = '';
-    $('alert').textContent = 'Connection lost';
-    $('info').textContent = 'Reconnect before relying on alerts.';
-  } finally {
-    clearTimeout(timer);
+    $('alert').textContent = 'Cannot monitor';
+    $('info').textContent = e.message;
   }
   setTimeout(refresh, 1000);
 }
 refresh();
-</script>
-</body>
-</html>
+</script></body></html>
 """
 
 
-# --------------------------------------------------------------------------
-# HTTP server
-# --------------------------------------------------------------------------
-
 class Handler(BaseHTTPRequestHandler):
-    watcher: LogWatcher = None  # set by serve()
+    gate = None
+    key = None
     protocol_version = "HTTP/1.1"
 
-    # -- helpers ----------------------------------------------------------
-    def _send(self, code, body, ctype="application/json"):
+    def _send(self, code, body, content_type="application/json"):
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(code)
-        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(data)
 
-    def _json(self, obj, code=200):
-        self._send(code, obj)
-
-    def log_message(self, fmt, *args):  # quieter logging
+    def log_message(self, fmt, *args):
         if self.path != "/api/status":
             sys.stderr.write("[http] %s\n" % (fmt % args))
 
-    # -- routes -----------------------------------------------------------
+    def _authorized(self):
+        supplied = self.headers.get("X-CS2AFK-Key", "")
+        try:
+            return bool(self.key and secrets.compare_digest(supplied, self.key))
+        except TypeError:
+            return False
+
     def do_GET(self):
-        if self.path == "/" or self.path.startswith("/index"):
+        if self.path == "/":
             self._send(200, PAGE.encode(), "text/html; charset=utf-8")
         elif self.path == "/api/status":
-            self._json({"ok": True, **self.watcher.snapshot(), "can_accept": False})
+            if not self._authorized():
+                self._send(401, {"error": "Open the URL printed on the PC."})
+                return
+            self._send(200, {"ok": True, **self.gate.snapshot()})
         elif self.path == "/favicon.ico":
             self._send(204, b"")
         else:
-            self._json({"ok": False, "error": "not found"}, 404)
+            self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        if self.path == "/api/accept":
-            self._json({"ok": False, "error": "remote clicking disabled: dialog visibility cannot be verified"}, 409)
-        else:
-            self._json({"ok": False, "error": "not found"}, 404)
+        self.close_connection = True
+        if self.path != "/api/accept":
+            self._send(404, {"error": "not found"})
+            return
+        if not self._authorized():
+            self._send(401, {"error": "Open the URL printed on the PC."})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 128:
+                raise ValueError("Invalid request length.")
+            request = json.loads(self.rfile.read(length))
+            if not isinstance(request, dict) or type(request.get("event_id")) is not int:
+                raise ValueError("Invalid event ID.")
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+            self._send(400, {"error": "Invalid request."})
+            return
+        try:
+            dry_run = self.gate.accept(request["event_id"])
+        except ValueError as exc:
+            self._send(409, {"error": str(exc)})
+            return
+        except (OSError, RuntimeError) as exc:
+            self._send(503, {"error": str(exc)})
+            return
+        self._send(200, {"ok": True, "dry_run": dry_run})
 
 
-# --------------------------------------------------------------------------
-# Entry point
-# --------------------------------------------------------------------------
-
-def lan_urls(port):
-    urls = {f"http://localhost:{port}"}
+def lan_urls(port, key):
+    urls = {f"http://localhost:{port}/#{key}"}
     try:
-        import socket
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("192.0.2.1", 80))  # no traffic is actually sent
-            urls.add(f"http://{s.getsockname()[0]}:{port}")
-    except Exception:
-        pass
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 80))
+            urls.add(f"http://{sock.getsockname()[0]}:{port}/#{key}")
+    except OSError as exc:
+        print(f"[!] Could not determine LAN address: {exc}", file=sys.stderr)
     return sorted(urls)
 
 
-def serve(watcher, host, port):
-    Handler.watcher = watcher
+def serve(gate, host, port):
+    Handler.gate = gate
+    Handler.key = secrets.token_urlsafe(16)
     httpd = ThreadingHTTPServer((host, port), Handler)
     try:
-        watcher.start()
         print(f"cs2afk v{VERSION} listening on port {httpd.server_port}")
-        print(f"Watching: {watcher.path}")
-        for url in lan_urls(httpd.server_port):
+        for url in lan_urls(httpd.server_port, Handler.key):
             print(f"  -> {url}")
-        print("Open on your phone; Ctrl+C to stop. Remote clicking is disabled.")
+        print("Open the full URL on your phone. Ctrl+C to stop.")
         httpd.serve_forever()
     finally:
-        watcher.stop()
         httpd.server_close()
 
 
 def main():
-    ap = argparse.ArgumentParser(description="cs2afk - CS2 match-found log alerts")
-    ap.add_argument("--host", default="0.0.0.0")
-    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
-    ap.add_argument("--log", type=Path, default=None,
-                    help="path to CS2 console.log (default: find Steam library)")
-    args = ap.parse_args()
-
-    watcher = LogWatcher(args.log or default_log_path())
+    parser = argparse.ArgumentParser(description="CS2 local phone match-accept button")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--dry-run", action="store_true", help="detect without clicking")
+    args = parser.parse_args()
+    backend = WindowsCapture(args.dry_run) if sys.platform == "win32" else UnavailableCapture()
     try:
-        serve(watcher, args.host, args.port)
+        serve(VisualGate(backend), args.host, args.port)
     except KeyboardInterrupt:
         print("\nbye")
 
