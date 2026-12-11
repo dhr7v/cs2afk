@@ -20,10 +20,10 @@ crash dumps.
    certificate's SHA-256 fingerprint in the phone's certificate details with
    the one shown on the PC before accepting the warning. A new certificate and
    fingerprint are generated each time the app starts. If your phone does not
-   let you inspect the fingerprint, you cannot verify the server this way.
+   let you inspect the fingerprint, you cannot verify the server this way. TL;DR accept risk and continue :3
 4. Close the QR window and return focus to CS2. Keep it visible and in the
    foreground. Windowed fullscreen / borderless mode is recommended:
-   exclusive fullscreen or overlays may prevent capture.
+   exclusive fullscreen or overlays may prevent capture.[works on my machine:3]
 5. Tap **Enable sound**, keep the phone page open and awake, and queue. When
    the app detects a candidate button, it attempts to sound/vibrate and
    enables **ACCEPT MATCH**. Tap it to send one mouse click.
