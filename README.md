@@ -5,6 +5,8 @@ network. It uses no injection, game-memory access or screen sharing.
 The app samples part of the screen **locally in memory**; it does
 not save or transmit images. The operating system may page memory or create
 crash dumps.
+
+
 <img width="454" height="458" alt="image" src="https://github.com/user-attachments/assets/d71856d9-77c3-4290-8ae3-f049643df1be" />
 
 ## Setup
