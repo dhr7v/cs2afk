@@ -11,7 +11,7 @@ crash dumps.
 1. Install Python 3 on the Windows gaming PC.
 2. Download the repository and run `run.bat`. It installs the `qrcode` and
    `cryptography` Python packages on first run. Alternatively, run
-   `python -m pip install -r requirements.txt` once, then `python cs2afk.py`.
+   `python -m pip install -r requirements.txt` once, then `python cs2afk.py`. For isolated packages, read "Isolated Python Packages" below.
 3. On your phone, connected to the same trusted Wi-Fi, scan the QR code shown
    on the PC, or open the **full URL** printed on the PC, including the part
    after `#`. Allow Python through the Windows firewall on private networks
@@ -33,6 +33,19 @@ estimated from the current CS2 window, not a fixed desktop resolution. Close
 the console window or press Ctrl+C to stop it. Closing the QR window only hides
 the code. A new access key is generated on each start; scan the new code or
 use the newly printed URL after restarting.
+
+### Isolated Python Packages
+
+To install dependencies without polluting your global system packages, you can use virtualenv to create an isolated environment, like so:
+
+```
+# install packages (isolated)
+python -m pip install virtualenv
+virtualenv venv
+.\venv\Scripts\activate
+pip install -r requirements.txt
+python cs2afk.py
+```
 
 ## How it works
 
