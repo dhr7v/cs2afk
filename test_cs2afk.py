@@ -6,8 +6,9 @@ import json
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 
-from cs2afk import Handler, MAX_SAMPLE_AGE, VisualGate
+from cs2afk import Handler, MAX_SAMPLE_AGE, VisualGate, lan_urls, show_phone_qr
 from windows_capture import Target, WindowsCapture, find_button
 
 
@@ -185,6 +186,42 @@ class WindowsInputTests(unittest.TestCase):
         self.capture.dry_run = True
         self.capture.click(self.target)
         self.assertEqual(self.capture.user.sent, [])
+
+
+class PhoneLinkTests(unittest.TestCase):
+    def test_wildcard_uses_detected_lan_address_and_full_key(self):
+        with patch("cs2afk.socket.socket") as socket_factory:
+            sock = socket_factory.return_value.__enter__.return_value
+            sock.getsockname.return_value = ("192.168.1.23", 12345)
+            urls, phone_url = lan_urls(8777, "key-123")
+        self.assertEqual(phone_url, "http://192.168.1.23:8777/#key-123")
+        self.assertEqual(urls, ["http://localhost:8777/#key-123", phone_url])
+
+    def test_explicit_and_loopback_bind_addresses(self):
+        urls, phone_url = lan_urls(8777, "key", "192.168.1.24")
+        self.assertEqual(urls, ["http://192.168.1.24:8777/#key"])
+        self.assertEqual(phone_url, urls[0])
+        urls, phone_url = lan_urls(8777, "key", "127.0.0.1")
+        self.assertEqual(urls, ["http://localhost:8777/#key"])
+        self.assertIsNone(phone_url)
+
+    def test_no_lan_route_keeps_local_link(self):
+        with patch("cs2afk.socket.socket", side_effect=OSError("no route")):
+            urls, phone_url = lan_urls(8777, "key")
+        self.assertEqual(urls, ["http://localhost:8777/#key"])
+        self.assertIsNone(phone_url)
+
+    def test_qr_window_encodes_complete_url(self):
+        url = "http://192.168.1.23:8777/#key-123"
+        with patch("qrcode.QRCode") as qr_class, patch("tkinter.Tk") as root_class, \
+             patch("tkinter.Canvas") as canvas_class, patch("tkinter.Label"):
+            qr = qr_class.return_value
+            qr.get_matrix.return_value = [[True, False], [False, True]]
+            show_phone_qr(url)
+        qr.add_data.assert_called_once_with(url)
+        qr.make.assert_called_once_with(fit=True)
+        self.assertEqual(canvas_class.return_value.create_rectangle.call_count, 2)
+        root_class.return_value.destroy.assert_called_once()
 
 
 class HTTPTests(unittest.TestCase):
