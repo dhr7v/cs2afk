@@ -2,13 +2,16 @@
 """Screen matcher, click-gate and HTTP tests; no real screen capture."""
 
 import http.client
+import hashlib
 import json
+import ssl
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 
 from cs2afk import Handler, MAX_SAMPLE_AGE, VisualGate, lan_urls, show_phone_qr
+from local_tls import create_server_context
 from windows_capture import Target, WindowsCapture, find_button
 
 
@@ -194,30 +197,30 @@ class PhoneLinkTests(unittest.TestCase):
             sock = socket_factory.return_value.__enter__.return_value
             sock.getsockname.return_value = ("192.168.1.23", 12345)
             urls, phone_url = lan_urls(8777, "key-123")
-        self.assertEqual(phone_url, "http://192.168.1.23:8777/#key-123")
-        self.assertEqual(urls, ["http://localhost:8777/#key-123", phone_url])
+        self.assertEqual(phone_url, "https://192.168.1.23:8777/#key-123")
+        self.assertEqual(urls, ["https://localhost:8777/#key-123", phone_url])
 
     def test_explicit_and_loopback_bind_addresses(self):
         urls, phone_url = lan_urls(8777, "key", "192.168.1.24")
-        self.assertEqual(urls, ["http://192.168.1.24:8777/#key"])
+        self.assertEqual(urls, ["https://192.168.1.24:8777/#key"])
         self.assertEqual(phone_url, urls[0])
         urls, phone_url = lan_urls(8777, "key", "127.0.0.1")
-        self.assertEqual(urls, ["http://localhost:8777/#key"])
+        self.assertEqual(urls, ["https://localhost:8777/#key"])
         self.assertIsNone(phone_url)
 
     def test_no_lan_route_keeps_local_link(self):
         with patch("cs2afk.socket.socket", side_effect=OSError("no route")):
             urls, phone_url = lan_urls(8777, "key")
-        self.assertEqual(urls, ["http://localhost:8777/#key"])
+        self.assertEqual(urls, ["https://localhost:8777/#key"])
         self.assertIsNone(phone_url)
 
     def test_qr_window_encodes_complete_url(self):
-        url = "http://192.168.1.23:8777/#key-123"
+        url = "https://192.168.1.23:8777/#key-123"
         with patch("qrcode.QRCode") as qr_class, patch("tkinter.Tk") as root_class, \
              patch("tkinter.Canvas") as canvas_class, patch("tkinter.Label"):
             qr = qr_class.return_value
             qr.get_matrix.return_value = [[True, False], [False, True]]
-            show_phone_qr(url)
+            show_phone_qr(url, "fingerprint")
         qr.add_data.assert_called_once_with(url)
         qr.make.assert_called_once_with(fit=True)
         self.assertEqual(canvas_class.return_value.create_rectangle.call_count, 2)
@@ -276,6 +279,89 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/api/accept", "test-key",
                                       '{"event_id":1}')[0], 409)
         self.assertEqual(self.backend.clicks, [])
+
+
+class TLSTests(unittest.TestCase):
+    def setUp(self):
+        Handler.gate = VisualGate(FakeCapture())
+        Handler.key = "test-key"
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        context, certificate, self.fingerprint = create_server_context(
+            ["https://localhost:8777/#test-key", "https://127.0.0.1:8777/#test-key"]
+        )
+        self.certificate = certificate
+        self.client_context = ssl.create_default_context(cadata=certificate.decode())
+        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        self.thread = threading.Thread(target=self.server.serve_forever)
+        self.thread.start()
+        self.addCleanup(self.close_server)
+
+    def close_server(self):
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+
+    def test_https_requires_key_and_accepts_authenticated_request(self):
+        for key, expected in ((None, 401), ("test-key", 200)):
+            with self.subTest(key=key):
+                conn = http.client.HTTPSConnection(
+                    "127.0.0.1", self.server.server_port, context=self.client_context, timeout=3
+                )
+                try:
+                    headers = {"X-CS2AFK-Key": key} if key else {}
+                    conn.request("GET", "/api/status", headers=headers)
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, expected)
+                    response.read()
+                finally:
+                    conn.close()
+        digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(self.certificate.decode())).hexdigest()
+        self.assertEqual(self.fingerprint.replace(":", "").lower(), digest)
+
+    def test_https_accept_remains_guarded_by_pairing_key(self):
+        conn = http.client.HTTPSConnection(
+            "127.0.0.1", self.server.server_port, context=self.client_context, timeout=3
+        )
+        try:
+            conn.request("POST", "/api/accept", '{"event_id":1}')
+            response = conn.getresponse()
+            self.assertEqual(response.status, 401)
+            response.read()
+        finally:
+            conn.close()
+        conn = http.client.HTTPSConnection(
+            "127.0.0.1", self.server.server_port, context=self.client_context, timeout=3
+        )
+        try:
+            conn.request("POST", "/api/accept", '{"event_id":1}',
+                         headers={"X-CS2AFK-Key": "test-key"})
+            response = conn.getresponse()
+            self.assertEqual(response.status, 409)
+            response.read()
+        finally:
+            conn.close()
+
+    def test_new_context_uses_a_new_certificate(self):
+        _, certificate, fingerprint = create_server_context(["https://127.0.0.1:8777/"])
+        self.assertNotEqual(certificate, self.certificate)
+        self.assertNotEqual(fingerprint, self.fingerprint)
+
+    def test_default_trust_rejects_self_signed_certificate(self):
+        conn = http.client.HTTPSConnection("127.0.0.1", self.server.server_port, timeout=3)
+        try:
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                conn.request("GET", "/")
+        finally:
+            conn.close()
+
+    def test_plain_http_is_not_accepted(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+        try:
+            with self.assertRaises((ConnectionError, OSError, http.client.RemoteDisconnected)):
+                conn.request("GET", "/")
+                conn.getresponse()
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

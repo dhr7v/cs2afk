@@ -9,13 +9,18 @@ crash dumps.
 ## Setup
 
 1. Install Python 3 on the Windows gaming PC.
-2. Download the repository and run `run.bat`. It installs the small `qrcode`
-   Python package on first run. Alternatively, run
+2. Download the repository and run `run.bat`. It installs the `qrcode` and
+   `cryptography` Python packages on first run. Alternatively, run
    `python -m pip install -r requirements.txt` once, then `python cs2afk.py`.
 3. On your phone, connected to the same trusted Wi-Fi, scan the QR code shown
    on the PC, or open the **full URL** printed on the PC, including the part
    after `#`. Allow Python through the Windows firewall on private networks
    if prompted. The QR code is generated locally.
+   The phone will warn that the HTTPS certificate is self-signed. Compare the
+   certificate's SHA-256 fingerprint in the phone's certificate details with
+   the one shown on the PC before accepting the warning. A new certificate and
+   fingerprint are generated each time the app starts. If your phone does not
+   let you inspect the fingerprint, you cannot verify the server this way.
 4. Close the QR window and return focus to CS2. Keep it visible and in the
    foreground. Windowed fullscreen / borderless mode is recommended:
    exclusive fullscreen or overlays may prevent capture.
@@ -54,10 +59,15 @@ or the page is closed. Keep CS2 in the foreground and visible on the PC.
 ## Safety and development
 
 The phone URL and QR code contain a per-run secret. Anyone with it can control
-the button. The connection is plain HTTP, so only use a trusted LAN; do not
-expose the server to the internet or share the URL or QR code. The secret
-changes when the app restarts. If the QR window cannot open, the printed URL
-still works.
+the button. HTTPS encrypts traffic, but the self-signed certificate is not
+automatically trusted: dismissing its warning without verifying the
+fingerprint leaves you vulnerable to impersonation. Some mobile browsers may
+not allow a self-signed certificate exception or fingerprint inspection.
+Use only a trusted LAN; do not expose the server to the internet or share the
+URL or QR code. The certificate and secret change on restart. The private key
+is briefly written to a temporary directory to configure TLS, then deleted; a
+crash can leave temporary files behind. If the QR window cannot open, the
+printed URL still works.
 
 Run `python cs2afk.py --dry-run` to test detection without sending clicks.
 `--host` and `--port` override the listen address and port (default 8777).
