@@ -1,28 +1,38 @@
 # CS2AFK [in dev]
 
 An experimental phone button for accepting CS2 matches over a trusted local
-network. It uses no injection, game-memory access, screen sharing or Python
-packages. The app samples part of the screen **locally in memory**; it does
+network. It uses no injection, game-memory access or screen sharing.
+The app samples part of the screen **locally in memory**; it does
 not save or transmit images. The operating system may page memory or create
 crash dumps.
 
 ## Setup
 
 1. Install Python 3 on the Windows gaming PC.
-2. Download the repository and run `run.bat` or `python cs2afk.py`.
-3. Keep CS2 visible and in the foreground. Windowed fullscreen / borderless
-   mode is recommended: exclusive fullscreen or overlays may prevent capture.
-4. On your phone, connected to the same trusted Wi-Fi, open the **full URL**
-   printed on the PC, including the part after `#`. Allow Python through the
-   Windows firewall on private networks if prompted.
+2. Download the repository and run `run.bat`. It installs the `qrcode` and
+   `cryptography` Python packages on first run. Alternatively, run
+   `python -m pip install -r requirements.txt` once, then `python cs2afk.py`.
+3. On your phone, connected to the same trusted Wi-Fi, scan the QR code shown
+   on the PC, or open the **full URL** printed on the PC, including the part
+   after `#`. Allow Python through the Windows firewall on private networks
+   if prompted. The QR code is generated locally.
+   The phone will warn that the HTTPS certificate is self-signed. Compare the
+   certificate's SHA-256 fingerprint in the phone's certificate details with
+   the one shown on the PC before accepting the warning. A new certificate and
+   fingerprint are generated each time the app starts. If your phone does not
+   let you inspect the fingerprint, you cannot verify the server this way.
+4. Close the QR window and return focus to CS2. Keep it visible and in the
+   foreground. Windowed fullscreen / borderless mode is recommended:
+   exclusive fullscreen or overlays may prevent capture.
 5. Tap **Enable sound**, keep the phone page open and awake, and queue. When
    the app detects a candidate button, it attempts to sound/vibrate and
    enables **ACCEPT MATCH**. Tap it to send one mouse click.
 
 No Steam launch options or calibration are required. The button location is
 estimated from the current CS2 window, not a fixed desktop resolution. Close
-the app window or press Ctrl+C to stop it. A new access key is generated on
-each start; use the newly printed URL after restarting.
+the console window or press Ctrl+C to stop it. Closing the QR window only hides
+the code. A new access key is generated on each start; scan the new code or
+use the newly printed URL after restarting.
 
 ## How it works
 
@@ -48,10 +58,16 @@ or the page is closed. Keep CS2 in the foreground and visible on the PC.
 
 ## Safety and development
 
-The phone URL contains a per-run secret. Anyone with it can control the
-button. The connection is plain HTTP, so only use a trusted LAN; do not
-expose the server to the internet or share the URL. The secret changes when
-the app restarts.
+The phone URL and QR code contain a per-run secret. Anyone with it can control
+the button. HTTPS encrypts traffic, but the self-signed certificate is not
+automatically trusted: dismissing its warning without verifying the
+fingerprint leaves you vulnerable to impersonation. Some mobile browsers may
+not allow a self-signed certificate exception or fingerprint inspection.
+Use only a trusted LAN; do not expose the server to the internet or share the
+URL or QR code. The certificate and secret change on restart. The private key
+is briefly written to a temporary directory to configure TLS, then deleted; a
+crash can leave temporary files behind. If the QR window cannot open, the
+printed URL still works.
 
 Run `python cs2afk.py --dry-run` to test detection without sending clicks.
 `--host` and `--port` override the listen address and port (default 8777).

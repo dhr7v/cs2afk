@@ -2,6 +2,7 @@
 """Local phone control for a CS2 match-ready button."""
 
 import argparse
+import ipaddress
 import json
 import secrets
 import socket
@@ -10,6 +11,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from local_tls import create_server_context
 from windows_capture import WindowsCapture
 
 VERSION = "2.0.0"
@@ -333,15 +335,66 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {"ok": True, "dry_run": dry_run})
 
 
-def lan_urls(port, key):
-    urls = {f"http://localhost:{port}/#{key}"}
+def lan_urls(port, key, host="0.0.0.0"):
+    """Return reachable local links and a phone URL, if one is available."""
+    address = ipaddress.ip_address(host)
+    urls = []
+    if address.is_unspecified or address.is_loopback:
+        urls.append(f"https://localhost:{port}/#{key}")
+    if address.is_unspecified:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect(("192.0.2.1", 80))
+                address = ipaddress.ip_address(sock.getsockname()[0])
+        except OSError as exc:
+            print(f"[!] Could not determine LAN address: {exc}", file=sys.stderr)
+            return urls, None
+    phone_url = None
+    if not address.is_loopback and not address.is_unspecified:
+        phone_url = f"https://{address}:{port}/#{key}"
+        urls.append(phone_url)
+    return urls, phone_url
+
+
+def show_phone_qr(url, fingerprint):
+    """Display a locally generated QR code; closing the window hides it."""
+    import tkinter as tk
+
+    import qrcode
+
+    qr = qrcode.QRCode(border=4)
+    qr.add_data(url)
+    qr.make(fit=True)
+    matrix = qr.get_matrix()
+    scale = 6
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.connect(("192.0.2.1", 80))
-            urls.add(f"http://{sock.getsockname()[0]}:{port}/#{key}")
-    except OSError as exc:
-        print(f"[!] Could not determine LAN address: {exc}", file=sys.stderr)
-    return sorted(urls)
+        root = tk.Tk()
+        root.title("cs2afk - phone link")
+        root.protocol("WM_DELETE_WINDOW", root.quit)
+        try:
+            tk.Label(root, text="Scan with your phone on the same Wi-Fi").pack(padx=16, pady=10)
+            canvas = tk.Canvas(root, width=len(matrix) * scale, height=len(matrix) * scale,
+                               background="white", highlightthickness=0)
+            canvas.pack(padx=16)
+            for y, row in enumerate(matrix):
+                for x, dark in enumerate(row):
+                    if dark:
+                        canvas.create_rectangle(x * scale, y * scale, (x + 1) * scale,
+                                                (y + 1) * scale, fill="black", outline="")
+            tk.Label(root, text=url, wraplength=420).pack(padx=16, pady=10)
+            tk.Label(root, text="Certificate SHA-256 (verify on your phone):").pack(padx=16)
+            tk.Label(root, text=fingerprint, wraplength=420).pack(padx=16, pady=(0, 10))
+            tk.Label(root, text="Close this window and return focus to CS2.").pack(padx=16, pady=(0, 10))
+            # Keep Python responsive to Ctrl+C while Tk's event loop is active.
+            def tick():
+                root.after(200, tick)
+
+            tick()
+            root.mainloop()
+        finally:
+            root.destroy()
+    except tk.TclError as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
 def serve(gate, host, port):
@@ -350,10 +403,28 @@ def serve(gate, host, port):
     httpd = ThreadingHTTPServer((host, port), Handler)
     try:
         print(f"cs2afk v{VERSION} listening on port {httpd.server_port}")
-        for url in lan_urls(httpd.server_port, Handler.key):
+        urls, phone_url = lan_urls(httpd.server_port, Handler.key, httpd.server_address[0])
+        context, _, fingerprint = create_server_context(urls)
+        httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+        for url in urls:
             print(f"  -> {url}")
-        print("Open the full URL on your phone. Ctrl+C to stop.")
-        httpd.serve_forever()
+        print(f"Certificate SHA-256: {fingerprint}")
+        print("Self-signed certificate: verify the fingerprint on your phone before connecting.")
+        if not phone_url:
+            print("[!] No phone-accessible address found; check the network and --host.", file=sys.stderr)
+        print("Scan the QR code or open the full URL on your phone. Ctrl+C to stop.", flush=True)
+        server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        server_thread.start()
+        try:
+            if phone_url:
+                try:
+                    show_phone_qr(phone_url, fingerprint)
+                except (ImportError, RuntimeError) as exc:
+                    print(f"[!] QR window unavailable: {exc}. Use the printed URL.", file=sys.stderr)
+            server_thread.join()
+        finally:
+            httpd.shutdown()
+            server_thread.join()
     finally:
         httpd.server_close()
 
@@ -369,6 +440,10 @@ def main():
         serve(VisualGate(backend), args.host, args.port)
     except KeyboardInterrupt:
         print("\nbye")
+    except ImportError as exc:
+        print(f"Missing dependency: {exc}. Run python -m pip install -r requirements.txt",
+              file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
