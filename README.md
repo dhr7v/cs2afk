@@ -42,6 +42,10 @@ found a match when monitoring starts, that event will not be detected.
   buffering, or other reservation events can cause missed or false alerts.
   The alert disappears after 20 seconds; this is a display timeout, **not**
   evidence of how long the dialog stays open.
+- Valve's [match-accept UI script](https://github.com/SteamDatabase/GameTracking-CS2/blob/master/game/csgo/pak01_dir/panorama/scripts/popups/popup_accept_match.js)
+  checks readiness and submits acceptance through CS2's internal `LobbyAPI`.
+  That does not establish an external, supported API for this app to query
+  dialog visibility or submit an acceptance.
 - **Monitoring log** means the file is readable, not that `-condebug` is
   active or that CS2 is currently writing to it. An old log can exist even
   with logging disabled. If the path is missing or unreadable, the phone

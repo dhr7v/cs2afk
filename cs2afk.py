@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -60,6 +61,7 @@ class LogWatcher:
         self.stop_event = threading.Event()
         self.thread = None
         self.health = "starting"
+        self.monitor_id = secrets.token_hex(8)
         self.event_id = 0
         self.event_at = None
         self.last_session = None
@@ -77,6 +79,7 @@ class LogWatcher:
         with self.lock:
             return {
                 "monitor": self.health,
+                "monitor_id": self.monitor_id,
                 "event_id": self.event_id,
                 "alert_active": (self.health == "watching" and self.event_at is not None
                                  and time.monotonic() - self.event_at < ALERT_SECONDS),
@@ -204,7 +207,7 @@ PAGE = """<!DOCTYPE html>
 const $ = id => document.getElementById(id);
 
 let audio;
-let seenEvent = 0;
+let seenEvent = '';
 let alerting = false;
 
 function beep() {
@@ -233,8 +236,12 @@ $('sound').onclick = async () => {
 };
 
 async function refresh() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
   try {
-    const s = await fetch('/api/status', {cache: 'no-store'}).then(r => r.json());
+    const response = await fetch('/api/status', {cache: 'no-store', signal: controller.signal});
+    if (!response.ok) throw new Error('Status request failed');
+    const s = await response.json();
     $('pill').textContent = s.monitor === 'watching' ? 'MONITORING LOG' : 'MONITOR ' + s.monitor.toUpperCase();
     $('pill').className = 'pill ' + (s.monitor === 'watching' ? 'on' : 'off');
     alerting = s.alert_active;
@@ -243,8 +250,9 @@ async function refresh() {
     $('info').textContent = s.monitor === 'watching'
       ? 'Watching for new log entries. This does not verify that CS2 logging is enabled.'
       : 'Log unavailable. Check -condebug and the log path shown on the PC.';
-    if (alerting && s.event_id !== seenEvent) {
-      seenEvent = s.event_id;
+    const eventKey = s.monitor_id + ':' + s.event_id;
+    if (alerting && eventKey !== seenEvent) {
+      seenEvent = eventKey;
       beep();
       if (navigator.vibrate) navigator.vibrate([300, 150, 300]);
     }
@@ -255,6 +263,8 @@ async function refresh() {
     $('alert').className = '';
     $('alert').textContent = 'Connection lost';
     $('info').textContent = 'Reconnect before relying on alerts.';
+  } finally {
+    clearTimeout(timer);
   }
   setTimeout(refresh, 1000);
 }

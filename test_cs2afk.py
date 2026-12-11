@@ -110,6 +110,11 @@ class HTTPTests(MonitorTests):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)["monitor"], "watching")
         self.assertFalse(json.loads(body)["can_accept"])
+        self.assertEqual(json.loads(body)["monitor_id"], self.watcher.monitor_id)
+
+    def test_monitor_identity_changes_on_restart(self):
+        other = LogWatcher(self.log)
+        self.assertNotEqual(self.watcher.snapshot()["monitor_id"], other.snapshot()["monitor_id"])
 
     def test_accept_is_rejected_even_after_a_match_event(self):
         self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:NEW:1]\n")
