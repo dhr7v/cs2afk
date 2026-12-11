@@ -1,152 +1,124 @@
 #!/usr/bin/env python3
-"""Tests for cs2afk: endpoint behavior and resolution-scaling math.
-
-Run:  python test_cs2afk.py
-Works on any OS - uses the DryRunMouse backend, no real clicks.
-"""
+"""Tests for log monitoring and the fail-closed HTTP API."""
 
 import http.client
 import json
 import tempfile
 import threading
+import time
 import unittest
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from cs2afk import AppState, DryRunMouse, Handler
+from cs2afk import ALERT_SECONDS, Handler, LogWatcher
 
 
-class ServerFixture(unittest.TestCase):
-    """Spin up a real HTTP server on an ephemeral port with a fake mouse."""
+def wait_for(predicate, timeout=3):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError("timed out waiting for monitor")
 
-    @classmethod
-    def setUpClass(cls):
-        cls.tmp = tempfile.TemporaryDirectory()
-        cfg = Path(cls.tmp.name) / "config.json"
-        # Fake 2560x1440 screen; accept at the default 0.5 / 0.61.
-        cls.mouse = DryRunMouse(2560, 1440)
-        cls.state = AppState(cls.mouse, config_path=cfg, dry_run=True)
-        cls.state.config["port"] = 0
-        Handler.state = cls.state
-        from http.server import ThreadingHTTPServer
-        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        cls.port = cls.httpd.server_address[1]
-        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
-        cls.thread.start()
 
-    @classmethod
-    def tearDownClass(cls):
-        cls.httpd.shutdown()
-        cls.thread.join()
-        cls.tmp.cleanup()
+class MonitorTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = Path(self.tmp.name) / "console.log"
+        self.log.write_bytes(b"[Client] CheckServerReservation: 1 @ =[A:1:OLD:1]\n")
+        self.watcher = LogWatcher(self.log, poll_interval=0.01)
+        self.watcher.start()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.watcher.stop)
+        wait_for(lambda: self.watcher.snapshot()["monitor"] == "watching")
+
+    def append(self, data):
+        with self.log.open("ab") as stream:
+            stream.write(data)
+
+    def test_only_new_complete_events_are_reported_and_deduplicated(self):
+        self.assertEqual(self.watcher.snapshot()["event_id"], 0)
+        self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:NEW")
+        time.sleep(0.05)
+        self.assertEqual(self.watcher.snapshot()["event_id"], 0)
+        self.append(b":1]\n[Client] CheckServerReservation: 2 @ =[A:1:NEW:1]\n")
+        wait_for(lambda: self.watcher.snapshot()["event_id"] == 1)
+        self.assertTrue(self.watcher.snapshot()["alert_active"])
+        self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:NEW:1]\n")
+        time.sleep(0.05)
+        self.assertEqual(self.watcher.snapshot()["event_id"], 1)
+        self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:OTHER:1]\n")
+        wait_for(lambda: self.watcher.snapshot()["event_id"] == 2)
+
+    def test_alert_expires_without_claiming_dialog_state(self):
+        self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:NEW:1]\n")
+        wait_for(lambda: self.watcher.snapshot()["alert_active"])
+        with self.watcher.lock:
+            self.watcher.event_at = time.monotonic() - ALERT_SECONDS
+        self.assertFalse(self.watcher.snapshot()["alert_active"])
+
+    def test_missing_and_replaced_log_clears_alert_and_ignores_old_contents(self):
+        self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:NEW:1]\n")
+        wait_for(lambda: self.watcher.snapshot()["alert_active"])
+        self.log.unlink()
+        wait_for(lambda: self.watcher.snapshot()["monitor"] == "missing")
+        self.assertFalse(self.watcher.snapshot()["alert_active"])
+        self.log.write_bytes(b"[Client] CheckServerReservation: 1 @ =[A:1:STALE:1]\n")
+        wait_for(lambda: self.watcher.snapshot()["monitor"] == "watching")
+        self.assertEqual(self.watcher.snapshot()["event_id"], 1)
+        self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:AFTER:1]\n")
+        wait_for(lambda: self.watcher.snapshot()["event_id"] == 2)
+
+    def test_truncation_clears_current_alert(self):
+        self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:NEW:1]\n")
+        wait_for(lambda: self.watcher.snapshot()["alert_active"])
+        self.log.write_bytes(b"")
+        wait_for(lambda: not self.watcher.snapshot()["alert_active"])
+        self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:AGAIN:1]\n")
+        wait_for(lambda: self.watcher.snapshot()["event_id"] == 2)
+
+
+class HTTPTests(MonitorTests):
+    def setUp(self):
+        super().setUp()
+        Handler.watcher = self.watcher
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever)
+        self.thread.start()
+        self.addCleanup(self.close_server)
+
+    def close_server(self):
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
 
     def request(self, method, path):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        conn.request(method, path)
-        resp = conn.getresponse()
-        body = resp.read()
-        conn.close()
-        return resp.status, body
-
-    def get_json(self, path, method="GET"):
-        status, body = self.request(method, path)
-        return status, json.loads(body)
-
-    def setUp(self):
-        self.state.set_enabled(True)
-        self.state.config["accept"] = {"x": 0.5, "y": 0.61}
-        self.mouse.clicks.clear()
-        self.mouse._res = (2560, 1440)
-
-
-class TestEndpoints(ServerFixture):
-
-    def test_page_served(self):
-        status, body = self.request("GET", "/")
-        self.assertEqual(status, 200)
-        self.assertIn(b"ACCEPT MATCH", body)
-
-    def test_status_reports_resolution_and_target(self):
-        status, s = self.get_json("/api/status")
-        self.assertEqual(status, 200)
-        self.assertTrue(s["enabled"])
-        self.assertEqual(s["resolution"], [2560, 1440])
-        # 0.5*2560 = 1280, 0.61*1440 = 878.4 -> 878
-        self.assertEqual(s["accept_pixels"], [1280, 878])
-        self.assertEqual(s["accept_normalized"], {"x": 0.5, "y": 0.61})
-
-    def test_accept_clicks_at_scaled_pixels(self):
-        status, r = self.get_json("/api/accept", "POST")
-        self.assertEqual(status, 200)
-        self.assertTrue(r["ok"])
-        self.assertEqual(r["pixel"], [1280, 878])
-        self.assertEqual(self.mouse.clicks, [(1280, 878)])
-
-    def test_accept_scales_to_current_resolution(self):
-        # Simulate the user switching to a 1920x1080 display.
-        self.mouse._res = (1920, 1080)
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
         try:
-            status, r = self.get_json("/api/accept", "POST")
-            self.assertEqual(status, 200)
-            self.assertEqual(r["pixel"], [960, 659])  # 0.5*1920, 0.61*1080=658.8->659
-            self.assertEqual(self.mouse.clicks, [(960, 659)])
+            conn.request(method, path)
+            response = conn.getresponse()
+            return response.status, response.read()
         finally:
-            self.mouse._res = (2560, 1440)
+            conn.close()
 
-    def test_accept_blocked_when_disarmed(self):
-        self.state.set_enabled(False)
-        status, r = self.get_json("/api/accept", "POST")
+    def test_page_and_status(self):
+        status, page = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Remote clicking is disabled", page)
+        status, body = self.request("GET", "/api/status")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["monitor"], "watching")
+        self.assertFalse(json.loads(body)["can_accept"])
+
+    def test_accept_is_rejected_even_after_a_match_event(self):
+        self.append(b"[Client] CheckServerReservation: 1 @ =[A:1:NEW:1]\n")
+        wait_for(lambda: self.watcher.snapshot()["alert_active"])
+        status, body = self.request("POST", "/api/accept")
         self.assertEqual(status, 409)
-        self.assertFalse(r["ok"])
-        self.assertEqual(self.mouse.clicks, [])
-
-    def test_toggle_flips_and_persists(self):
-        status, r = self.get_json("/api/toggle", "POST")
-        self.assertEqual(status, 200)
-        self.assertFalse(r["enabled"])
-        # persisted to config.json
-        on_disk = json.loads(self.state.config_path.read_text())
-        self.assertFalse(on_disk["enabled"])
-        status, r = self.get_json("/api/toggle", "POST")
-        self.assertTrue(r["enabled"])
-
-    def test_calibrate_stores_normalized_coords(self):
-        self.mouse.set_position(640, 720)  # on a 2560x1440 fake screen
-        status, r = self.get_json("/api/calibrate", "POST")
-        self.assertEqual(status, 200)
-        self.assertEqual(r["normalized"], {"x": 0.25, "y": 0.5})
-        self.assertEqual(r["cursor"], [640, 720])
-        # subsequent accept uses the calibrated point
-        self.get_json("/api/accept", "POST")
-        self.assertEqual(self.mouse.clicks, [(640, 720)])
-
-    def test_pos_endpoint(self):
-        self.mouse.set_position(100, 200)
-        status, r = self.get_json("/api/pos")
-        self.assertEqual(status, 200)
-        self.assertEqual(r["cursor"], [100, 200])
-        self.assertEqual(r["normalized"], [round(100 / 2560, 4), round(200 / 1440, 4)])
-
-    def test_unknown_route_404(self):
-        status, _ = self.get_json("/nope")
-        self.assertEqual(status, 404)
-
-
-class TestConfigLoad(unittest.TestCase):
-    def test_default_config_created_on_first_run(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = Path(tmp) / "config.json"
-            state = AppState(DryRunMouse(), config_path=cfg, dry_run=True)
-            self.assertTrue(cfg.exists())
-            self.assertEqual(state.config["accept"], {"x": 0.5, "y": 0.61})
-
-    def test_existing_config_is_respected(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = Path(tmp) / "config.json"
-            cfg.write_text(json.dumps({"accept": {"x": 0.42, "y": 0.77}, "enabled": False}))
-            state = AppState(DryRunMouse(1000, 1000), config_path=cfg, dry_run=True)
-            self.assertEqual(state.accept_pixels(), (420, 770))
-            self.assertFalse(state.enabled)
+        self.assertFalse(json.loads(body)["ok"])
+        self.assertFalse(json.loads(self.request("GET", "/api/status")[1])["can_accept"])
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    unittest.main()

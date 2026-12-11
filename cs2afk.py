@@ -1,165 +1,151 @@
 #!/usr/bin/env python3
-"""cs2afk - remote "Accept Match" button for Counter-Strike 2.
+"""CS2 match-found log alerts on a local phone browser.
 
-A tiny zero-dependency web server that runs on your gaming PC and serves a
-mobile-friendly page to any device on your local network. Tapping the button
-on your phone makes the PC perform a single OS-level mouse click on CS2's
-ACCEPT button, at a preselected position scaled to the current screen
-resolution.
-
-No injection, no reading of CS2 memory, no screen capture: just one
-synthetic mouse click per tap (the same class of input as AutoHotkey or a
-Stream Deck macro).
-
-Usage:
-    python cs2afk.py [--port 8777] [--host 0.0.0.0] [--dry-run]
-
-Then open the printed URL on your phone (same network).
+Remote clicking is disabled: a reservation log entry does not prove that the
+accept dialog is still visible.
 """
 
 import argparse
-import ctypes
 import json
+import os
+import re
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 DEFAULT_PORT = 8777
-CONFIG_PATH = Path(__file__).resolve().with_name("config.json")
+MATCH_FOUND_RE = re.compile(rb"\[Client\] CheckServerReservation: 1 @ (=\[[^\]\r\n]+\])")
+ALERT_SECONDS = 20
 
-# Default normalized position of CS2's ACCEPT button (fraction of screen
-# width/height). Works as a starting point on 16:9; run one calibration
-# from the web page to make it exact for your setup.
-DEFAULT_CONFIG = {
-    "accept": {"x": 0.500, "y": 0.610},
-    "port": DEFAULT_PORT,
-    "enabled": True,
-}
-
-
-# --------------------------------------------------------------------------
-# Mouse backends
-# --------------------------------------------------------------------------
-
-class WindowsMouse:
-    """Real mouse control via Win32 (physical pixels, DPI-aware)."""
-
-    def __init__(self):
-        user32 = ctypes.windll.user32
-        # Make sure coordinates are physical pixels so that measurement,
-        # calibration and clicking all agree regardless of display scaling.
+def default_log_path():
+    """Find a CS2 installation in the default or a registered Steam library."""
+    roots = []
+    if sys.platform == "win32":
+        import winreg
         try:
-            user32.SetProcessDPIAware()
-        except Exception:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+                roots.append(Path(winreg.QueryValueEx(key, "SteamPath")[0]))
+        except OSError:
             pass
-        self._u = user32
-
-    def resolution(self):
-        return self._u.GetSystemMetrics(0), self._u.GetSystemMetrics(1)
-
-    def position(self):
-        class POINT(ctypes.Structure):
-            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
-        pt = POINT()
-        self._u.GetCursorPos(ctypes.byref(pt))
-        return pt.x, pt.y
-
-    def click(self, x, y):
-        self._u.SetCursorPos(int(x), int(y))
-        time.sleep(0.03)
-        self._u.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
-        time.sleep(0.03)
-        self._u.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
-
-
-class DryRunMouse:
-    """Fallback backend: logs instead of clicking.
-
-    Used automatically off-Windows (dev machines) and with --dry-run.
-    """
-
-    def __init__(self, width=1920, height=1080):
-        self._res = (width, height)
-        self._pos = (width // 2, height // 2)
-        self.clicks = []  # (x, y) history, handy for tests
-
-    def resolution(self):
-        return self._res
-
-    def position(self):
-        return self._pos
-
-    def set_position(self, x, y):
-        self._pos = (x, y)
-
-    def click(self, x, y):
-        self._pos = (int(x), int(y))
-        self.clicks.append((int(x), int(y)))
-        print(f"[dry-run] would click at ({int(x)}, {int(y)})")
-
-
-# --------------------------------------------------------------------------
-# Application state
-# --------------------------------------------------------------------------
-
-class AppState:
-    def __init__(self, mouse, config_path=CONFIG_PATH, dry_run=False):
-        self.mouse = mouse
-        self.dry_run = dry_run
-        self.config_path = Path(config_path)
-        self.lock = threading.Lock()  # serialize mouse operations
-        self.config = self._load_config()
-
-    def _load_config(self):
-        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    roots.append(Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / "Steam")
+    for steam in roots:
+        libraries = [steam]
         try:
-            on_disk = json.loads(self.config_path.read_text())
-            if isinstance(on_disk, dict):
-                cfg.update({k: v for k, v in on_disk.items() if k in cfg or k == "accept"})
-                if isinstance(on_disk.get("accept"), dict):
-                    cfg["accept"] = {
-                        "x": float(on_disk["accept"]["x"]),
-                        "y": float(on_disk["accept"]["y"]),
-                    }
+            vdf = (steam / "steamapps" / "libraryfolders.vdf").read_text(
+                encoding="utf-8", errors="replace"
+            )
+            libraries.extend(Path(p.replace("\\\\", "\\")) for p in
+                             re.findall(r'"\s*path\s*"\s*"([^"]+)"', vdf))
         except FileNotFoundError:
-            self._save(cfg)
-        except Exception as exc:
-            print(f"[!] could not parse {self.config_path}: {exc}; using defaults")
-        return cfg
+            pass
+        except OSError as exc:
+            print(f"[!] Cannot read Steam libraries: {exc}", file=sys.stderr)
+        for library in libraries:
+            game = library / "steamapps" / "common" / "Counter-Strike Global Offensive"
+            if game.is_dir():
+                return game / "game" / "csgo" / "console.log"
+    return roots[0] / "steamapps" / "common" / "Counter-Strike Global Offensive" / "game" / "csgo" / "console.log"
 
-    def _save(self, cfg=None):
-        self.config_path.write_text(json.dumps(cfg or self.config, indent=2))
 
-    @property
-    def enabled(self):
-        return bool(self.config.get("enabled", True))
+class LogWatcher:
+    """Watch only newly appended log lines, without exposing log contents."""
 
-    def set_enabled(self, value):
-        self.config["enabled"] = bool(value)
-        self._save()
+    def __init__(self, path, poll_interval=0.25):
+        self.path = Path(path)
+        self.poll_interval = poll_interval
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.thread = None
+        self.health = "starting"
+        self.event_id = 0
+        self.event_at = None
+        self.last_session = None
 
-    def accept_pixels(self):
-        """Normalized accept coords -> current-resolution pixel coords."""
-        w, h = self.mouse.resolution()
-        return round(self.config["accept"]["x"] * w), round(self.config["accept"]["y"] * h)
+    def start(self):
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
 
-    def accept_click(self):
+    def stop(self):
+        self.stop_event.set()
+        if self.thread:
+            self.thread.join()
+
+    def snapshot(self):
         with self.lock:
-            x, y = self.accept_pixels()
-            self.mouse.click(x, y)
-            return x, y
+            return {
+                "monitor": self.health,
+                "event_id": self.event_id,
+                "alert_active": (self.health == "watching" and self.event_at is not None
+                                 and time.monotonic() - self.event_at < ALERT_SECONDS),
+            }
 
-    def calibrate(self):
-        """Store the current cursor position as the accept position."""
+    def _health(self, health):
         with self.lock:
-            cx, cy = self.mouse.position()
-            w, h = self.mouse.resolution()
-            self.config["accept"] = {"x": round(cx / w, 4), "y": round(cy / h, 4)}
-            self._save()
-            return self.config["accept"], (cx, cy), (w, h)
+            self.health = health
+            if health != "watching":
+                self.event_at = None
+
+    def _line(self, line):
+        match = MATCH_FOUND_RE.search(line)
+        if not match:
+            return
+        with self.lock:
+            session = match.group(1)
+            if session != self.last_session:
+                self.last_session = session
+                self.event_id += 1
+                self.event_at = time.monotonic()
+                print("[match] Possible match found; return to the PC to accept.", flush=True)
+
+    def _run(self):
+        stream = None
+        identity = None
+        pending = b""
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    stat = self.path.stat()
+                    current_identity = (stat.st_dev, stat.st_ino)
+                    if stream is None or current_identity != identity or stat.st_size < stream.tell():
+                        if stream:
+                            stream.close()
+                        stream = self.path.open("rb")
+                        identity = current_identity
+                        # Ignore existing and rotated contents; they may be stale.
+                        stream.seek(0, os.SEEK_END)
+                        pending = b""
+                        with self.lock:
+                            self.event_at = None
+                            self.last_session = None
+                    self._health("watching")
+                    data = stream.read(65536)
+                    if data:
+                        lines = (pending + data).split(b"\n")
+                        pending = lines.pop()[-8192:]
+                        for line in lines:
+                            self._line(line)
+                        continue
+                except FileNotFoundError:
+                    self._health("missing")
+                    if stream:
+                        stream.close()
+                        stream = None
+                except OSError as exc:
+                    self._health("error")
+                    print(f"[!] Cannot monitor CS2 log: {exc}", file=sys.stderr, flush=True)
+                    if stream:
+                        stream.close()
+                        stream = None
+                    self.stop_event.wait(2)
+                    continue
+                self.stop_event.wait(self.poll_interval)
+        finally:
+            if stream:
+                stream.close()
+            self._health("stopped")
 
 
 # --------------------------------------------------------------------------
@@ -170,7 +156,7 @@ PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>cs2afk</title>
 <style>
   :root { color-scheme: dark; }
@@ -182,11 +168,10 @@ PAGE = """<!DOCTYPE html>
   .pill { padding:6px 14px; border-radius:999px; font-size:13px; font-weight:600; }
   .on  { background:#173b22; color:#5ee08a; border:1px solid #2c7a47; }
   .off { background:#3b1d1d; color:#ff8585; border:1px solid #7a2c2c; }
-  #accept { width:100%; max-width:420px; height:140px; font-size:28px; font-weight:800;
-            letter-spacing:1px; color:#08130b; background:linear-gradient(180deg,#5ee08a,#37b566);
-            border:none; border-radius:16px; box-shadow:0 6px 24px rgba(55,181,102,.35); }
-  #accept:active { transform:scale(.97); }
-  #accept:disabled { filter:grayscale(1) brightness(.6); box-shadow:none; }
+  #alert { width:100%; max-width:420px; padding:32px 20px; font-size:22px;
+           text-align:center; font-weight:700; border-radius:16px;
+           background:#1c2632; border:1px solid #2d3c4d; }
+  #alert.found { background:#795600; border-color:#ffcf56; color:#fff5d5; }
   .row { display:flex; gap:12px; width:100%; max-width:420px; }
   .btn { flex:1; padding:14px; font-size:15px; font-weight:600; color:#e8eef5;
          background:#1c2632; border:1px solid #2d3c4d; border-radius:12px; }
@@ -194,79 +179,86 @@ PAGE = """<!DOCTYPE html>
   .card { width:100%; max-width:420px; background:#161e28; border:1px solid #263343;
           border-radius:12px; padding:14px 16px; font-size:13px; line-height:1.7; }
   .card b { color:#9fc7ff; }
-  #toast { min-height:22px; font-size:14px; color:#5ee08a; }
-  code { background:#0b0f14; padding:1px 6px; border-radius:6px; }
 </style>
 </head>
 <body>
   <h1>CS2AFK</h1>
-  <div id="pill" class="pill off">...</div>
-
-  <button id="accept">ACCEPT MATCH</button>
-  <div id="toast"></div>
+  <div id="pill" class="pill off">CONNECTING</div>
+  <div id="alert" role="status" aria-live="polite">Connecting...</div>
 
   <div class="row">
-    <button class="btn" id="toggle">Arm / Disarm</button>
-    <button class="btn" id="calibrate">Calibrate</button>
+    <button class="btn" id="sound">Enable sound</button>
   </div>
-
   <div class="card">
-    <b>Calibrate once:</b> on the PC, hover the mouse exactly over CS2's
-    <b>ACCEPT</b> button, then tap <b>Calibrate</b> here. The position is
-    stored as a fraction of your resolution and re-scaled automatically.
+    Keep this page open and your phone awake. Sound requires a tap and may be
+    silenced by your phone or browser. A log event is not proof the dialog
+    is still visible; return to the PC to accept.
   </div>
-
-  <div class="card" id="info">loading...</div>
+  <div class="card">
+    <b>Remote clicking is disabled.</b> The game log cannot confirm that the
+    Accept dialog remains visible. This app does not confirm match acceptance.
+  </div>
+  <div class="card" id="info"></div>
 
 <script>
 const $ = id => document.getElementById(id);
 
-async function api(path) {
-  const r = await fetch(path, {method: path.startsWith('/api/') && path !== '/api/status' && path !== '/api/pos' ? 'POST' : 'GET', cache: 'no-store'});
-  return r.json();
+let audio;
+let seenEvent = 0;
+let alerting = false;
+
+function beep() {
+  if (!audio || audio.state !== 'running') return;
+  const osc = audio.createOscillator();
+  const gain = audio.createGain();
+  osc.frequency.value = 880;
+  gain.gain.value = 0.15;
+  osc.connect(gain).connect(audio.destination);
+  osc.start();
+  osc.stop(audio.currentTime + 0.5);
 }
 
-function toast(msg, bad) {
-  $('toast').textContent = msg;
-  $('toast').style.color = bad ? '#ff8585' : '#5ee08a';
-  setTimeout(() => { $('toast').textContent = ''; }, 4000);
-}
+$('sound').onclick = async () => {
+  try {
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    if (!Audio) throw new Error('Audio is not supported');
+    audio = audio || new Audio();
+    await audio.resume();
+    if (audio.state !== 'running') throw new Error('Audio is blocked');
+    $('sound').textContent = 'Sound enabled';
+    beep();
+  } catch (e) {
+    $('info').textContent = 'Could not enable sound: ' + e.message;
+  }
+};
 
 async function refresh() {
   try {
     const s = await fetch('/api/status', {cache: 'no-store'}).then(r => r.json());
-    $('pill').textContent = s.enabled ? 'ARMED' : 'DISARMED';
-    $('pill').className = 'pill ' + (s.enabled ? 'on' : 'off');
-    $('accept').disabled = !s.enabled;
-    $('info').innerHTML =
-      'Resolution: <code>' + s.resolution.join(' x ') + '</code><br>' +
-      'Target: <code>' + s.accept_pixels.join(', ') + ' px</code> ' +
-      '(norm ' + s.accept_normalized.x + ', ' + s.accept_normalized.y + ')' +
-      (s.dry_run ? '<br><b>dry-run mode: no real clicks</b>' : '');
-  } catch (e) { $('pill').textContent = 'SERVER UNREACHABLE'; }
+    $('pill').textContent = s.monitor === 'watching' ? 'MONITORING LOG' : 'MONITOR ' + s.monitor.toUpperCase();
+    $('pill').className = 'pill ' + (s.monitor === 'watching' ? 'on' : 'off');
+    alerting = s.alert_active;
+    $('alert').className = alerting ? 'found' : '';
+    $('alert').textContent = alerting ? 'Possible match found — return to PC!' : 'Waiting for a match event';
+    $('info').textContent = s.monitor === 'watching'
+      ? 'Watching for new log entries. This does not verify that CS2 logging is enabled.'
+      : 'Log unavailable. Check -condebug and the log path shown on the PC.';
+    if (alerting && s.event_id !== seenEvent) {
+      seenEvent = s.event_id;
+      beep();
+      if (navigator.vibrate) navigator.vibrate([300, 150, 300]);
+    }
+  } catch (e) {
+    alerting = false;
+    $('pill').textContent = 'SERVER UNREACHABLE';
+    $('pill').className = 'pill off';
+    $('alert').className = '';
+    $('alert').textContent = 'Connection lost';
+    $('info').textContent = 'Reconnect before relying on alerts.';
+  }
+  setTimeout(refresh, 1000);
 }
-
-$('accept').onclick = async () => {
-  $('accept').disabled = true;
-  try {
-    const r = await api('/api/accept');
-    if (r.ok) toast('Clicked at ' + r.pixel.join(', ') + (r.dry_run ? ' (dry-run)' : ''));
-    else toast(r.error || 'failed', true);
-  } catch (e) { toast('request failed', true); }
-  refresh();
-};
-
-$('toggle').onclick = async () => { await api('/api/toggle'); refresh(); };
-
-$('calibrate').onclick = async () => {
-  const r = await api('/api/calibrate');
-  if (r.ok) toast('Saved: ' + r.normalized.x + ', ' + r.normalized.y);
-  else toast(r.error || 'failed', true);
-  refresh();
-};
-
 refresh();
-setInterval(refresh, 5000);
 </script>
 </body>
 </html>
@@ -278,7 +270,7 @@ setInterval(refresh, 5000);
 # --------------------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
-    state: AppState = None  # set by serve()
+    watcher: LogWatcher = None  # set by serve()
     protocol_version = "HTTP/1.1"
 
     # -- helpers ----------------------------------------------------------
@@ -295,28 +287,15 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, obj)
 
     def log_message(self, fmt, *args):  # quieter logging
-        sys.stderr.write("[http] %s\n" % (fmt % args))
+        if self.path != "/api/status":
+            sys.stderr.write("[http] %s\n" % (fmt % args))
 
     # -- routes -----------------------------------------------------------
     def do_GET(self):
         if self.path == "/" or self.path.startswith("/index"):
             self._send(200, PAGE.encode(), "text/html; charset=utf-8")
         elif self.path == "/api/status":
-            s = self.state
-            self._json({
-                "ok": True,
-                "enabled": s.enabled,
-                "dry_run": s.dry_run,
-                "platform": sys.platform,
-                "resolution": list(s.mouse.resolution()),
-                "accept_normalized": s.config["accept"],
-                "accept_pixels": list(s.accept_pixels()),
-            })
-        elif self.path == "/api/pos":
-            x, y = self.state.mouse.position()
-            w, h = self.state.mouse.resolution()
-            self._json({"ok": True, "cursor": [x, y], "resolution": [w, h],
-                        "normalized": [round(x / w, 4), round(y / h, 4)]})
+            self._json({"ok": True, **self.watcher.snapshot(), "can_accept": False})
         elif self.path == "/favicon.ico":
             self._send(204, b"")
         else:
@@ -324,21 +303,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path == "/api/accept":
-            if not self.state.enabled:
-                self._json({"ok": False, "error": "disarmed - enable it first"}, 409)
-                return
-            x, y = self.state.accept_click()
-            print(f"[click] accept at ({x}, {y})")
-            self._json({"ok": True, "pixel": [x, y], "dry_run": self.state.dry_run})
-        elif self.path == "/api/toggle":
-            self.state.set_enabled(not self.state.enabled)
-            print(f"[state] enabled = {self.state.enabled}")
-            self._json({"ok": True, "enabled": self.state.enabled})
-        elif self.path == "/api/calibrate":
-            norm, cursor, res = self.state.calibrate()
-            print(f"[calibrate] cursor={cursor} res={res} -> {norm}")
-            self._json({"ok": True, "normalized": norm, "cursor": list(cursor),
-                        "resolution": list(res)})
+            self._json({"ok": False, "error": "remote clicking disabled: dialog visibility cannot be verified"}, 409)
         else:
             self._json({"ok": False, "error": "not found"}, 404)
 
@@ -359,37 +324,33 @@ def lan_urls(port):
     return sorted(urls)
 
 
-def make_mouse(dry_run):
-    if not dry_run and sys.platform == "win32":
-        return WindowsMouse(), False
-    if not dry_run:
-        print("[!] non-Windows host detected - running in dry-run mode (no real clicks)")
-    return DryRunMouse(), True
-
-
-def serve(state, host, port):
-    Handler.state = state
+def serve(watcher, host, port):
+    Handler.watcher = watcher
     httpd = ThreadingHTTPServer((host, port), Handler)
-    print(f"cs2afk v{VERSION} listening on port {port}")
-    for url in lan_urls(port):
-        print(f"  -> {url}")
-    print("Open one of these URLs on your phone (same network). Ctrl+C to stop.")
-    httpd.serve_forever()
+    try:
+        watcher.start()
+        print(f"cs2afk v{VERSION} listening on port {httpd.server_port}")
+        print(f"Watching: {watcher.path}")
+        for url in lan_urls(httpd.server_port):
+            print(f"  -> {url}")
+        print("Open on your phone; Ctrl+C to stop. Remote clicking is disabled.")
+        httpd.serve_forever()
+    finally:
+        watcher.stop()
+        httpd.server_close()
 
 
 def main():
-    ap = argparse.ArgumentParser(description="cs2afk - remote CS2 accept button")
+    ap = argparse.ArgumentParser(description="cs2afk - CS2 match-found log alerts")
     ap.add_argument("--host", default="0.0.0.0")
-    ap.add_argument("--port", type=int, default=None)
-    ap.add_argument("--dry-run", action="store_true",
-                    help="log clicks instead of performing them")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT)
+    ap.add_argument("--log", type=Path, default=None,
+                    help="path to CS2 console.log (default: find Steam library)")
     args = ap.parse_args()
 
-    mouse, dry = make_mouse(args.dry_run)
-    state = AppState(mouse, dry_run=dry or args.dry_run)
-    port = args.port or int(state.config.get("port", DEFAULT_PORT))
+    watcher = LogWatcher(args.log or default_log_path())
     try:
-        serve(state, args.host, port)
+        serve(watcher, args.host, args.port)
     except KeyboardInterrupt:
         print("\nbye")
 

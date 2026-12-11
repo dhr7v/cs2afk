@@ -1,120 +1,64 @@
 # cs2afk
 
-Remote **ACCEPT MATCH** button for Counter-Strike 2 — tap your phone, your PC clicks accept.
+An experimental, local-network CS2 match-found **alert** for a phone browser.
 
-A tiny, zero-dependency Python web server runs on your gaming PC and serves a
-mobile-friendly page to any device on your local network. Tapping the big
-button on your phone makes the PC perform **one OS-level mouse click** on
-CS2's ACCEPT button — at a preselected position that is **scaled to your
-current screen resolution automatically**.
+**Remote acceptance is disabled.** A console log entry can indicate that a
+match was found, but it does not prove that the Accept dialog is currently
+visible. The server rejects every `/api/accept` request rather than risk
+clicking something else. Return to the PC to accept. This version cannot
+confirm that a match was accepted.
 
-- **No injection** — never touches `cs2.exe`, its memory, or its files
-- **No screen share / screen capture** — nothing is read back, no background load
-- **Simple** — one file, one button, runs on the Python you already have
+## Setup on the gaming PC
 
-## Why accept-only?
-
-As of Premier Season 5, map selection is a **nomination draw** (Team 1
-nominates 1 map, Team 2 nominates 2, Team 1 nominates 1, then CS2 randomly
-draws one of the four) — the old ban-down-to-one veto is gone, and the window
-is short and turn-based, so remote map clicking is no longer practical. The
-match-accept dialog is the one step that punishes being AFK, so that's what
-this solves. (Current Active Duty pool, verified from recent game-data
-tracks: Ancient, Anubis, Cache, Dust II, Inferno, Mirage, Nuke.)
-
-## How it works
-
-```
-phone browser ──HTTP (LAN)──► cs2afk.py on your PC ──Win32 mouse_event──► CS2
-```
-
-1. `cs2afk.py` serves a webpage on your LAN (default port **8777**).
-2. The page has a big **ACCEPT MATCH** button (plus Arm/Disarm and Calibrate).
-3. Tapping it calls `POST /api/accept`; the server converts the stored
-   *normalized* coordinate (fraction of screen width/height) into pixels using
-   the **resolution at that moment**, moves the cursor there, and clicks once.
-
-Because coordinates are stored as fractions and multiplied by the live
-resolution on every tap, changing resolution (or GPU/driver updates shifting
-things) never breaks it.
-
-## Setup (gaming PC, Windows)
-
-1. Install **Python 3** from python.org (tick *"Add python.exe to PATH"*).
-2. Download `cs2afk.py` (that's the whole app).
-3. Run it — double-click `run.bat`, or:
+1. Install Python 3 for Windows.
+2. In Steam, open CS2 **Properties > General > Launch Options** and append
+   `-condebug`, keeping any existing options. Restart CS2. This enables CS2's
+   console log; it can increase disk writes and grow the log file.
+3. Run `run.bat` or `python cs2afk.py`. The program shows the log path and
+   phone URL. It attempts to find CS2 in your Steam libraries. If the printed
+   path is wrong, run:
    ```
-   python cs2afk.py
+   python cs2afk.py --log "C:\path\to\Counter-Strike Global Offensive\game\csgo\console.log"
    ```
-4. Allow it through the Windows firewall if prompted (private network).
-5. On your phone (same Wi-Fi), open the printed URL, e.g. `http://192.168.1.50:8777`.
+4. On the same trusted Wi-Fi, open the printed URL on your phone. Allow the
+   server through the Windows firewall for private networks if necessary.
+   Tap **Enable sound** and check that you hear the test beep.
+5. Keep the page in the foreground and the phone awake and audible. Queue in
+   CS2. If a matching new log entry arrives, the page displays **Possible
+   match found** and attempts to play a sound and vibrate. Go to the PC and
+   check the actual dialog immediately.
 
-Running = on. `Ctrl+C` (or closing the window) = off. There's also an
-**Arm/Disarm** toggle in the page as a safety.
+The listener only runs while the app is open. Close its window or press
+Ctrl+C to stop it. Existing log lines are ignored at startup and when a log
+is replaced, so start the app **before** queuing. If the game has already
+found a match when monitoring starts, that event will not be detected.
 
-## One-time calibration (~10 seconds)
+## Limitations
 
-The default target `(0.500, 0.610)` is a sensible 16:9 guess for the ACCEPT
-button, but make it exact:
-
-1. In CS2, get a match-ready dialog (or just hover where the ACCEPT button
-   appears — center of the screen modal).
-2. On the PC, **hover the mouse exactly over the ACCEPT button** (don't click).
-3. On the phone, tap **Calibrate**.
-
-The cursor position is saved to `config.json` as a normalized coordinate and
-used from then on at any resolution.
-
-## Files
-
-| file | purpose |
-|---|---|
-| `cs2afk.py` | the entire app (server + web UI + mouse control) |
-| `run.bat` | double-click launcher for Windows |
-| `config.json` | auto-created on first run; your calibrated position, port, armed state |
-| `test_cs2afk.py` | test suite (uses a fake mouse — no real clicks) |
-
-## config.json
-
-```json
-{
-  "accept": { "x": 0.5, "y": 0.6102 },
-  "port": 8777,
-  "enabled": true
-}
-```
-
-- `accept.x / accept.y` — normalized target (0–1 fraction of width/height). Edit by hand or via Calibrate.
-- `port` — server port (CLI `--port` overrides).
-- `enabled` — armed state; when `false`, `/api/accept` is refused with 409.
-
-## HTTP API
-
-| route | method | effect |
-|---|---|---|
-| `/` | GET | the mobile web UI |
-| `/api/status` | GET | enabled flag, resolution, normalized + pixel target |
-| `/api/accept` | POST | click the accept position (409 if disarmed) |
-| `/api/toggle` | POST | flip armed/disarmed (persisted) |
-| `/api/calibrate` | POST | save the current cursor position as the target |
-| `/api/pos` | GET | live cursor position + resolution (debugging) |
-
-## Safety / anti-cheat notes
-
-- The only thing sent to the OS is a `SetCursorPos` + `mouse_event` left-click —
-  the same class of input as AutoHotkey or an Elgato Stream Deck macro. The
-  CS2 process is never opened, read, or written.
-- The server binds to all interfaces so your phone can reach it. Anyone on
-  your network can tap the button — fine at home; don't run it on networks
-  you don't trust.
+- The signal is based on the `CheckServerReservation: 1` entry used by
+  [another CS2 project](https://github.com/zampierilucas/QOL-Scripts/blob/main/src/cs2/console_watcher.py).
+  It is not a documented dialog-visibility API and has **not been verified
+  against a live Premier queue in this app**. CS2 updates, logging changes,
+  buffering, or other reservation events can cause missed or false alerts.
+  The alert disappears after 20 seconds; this is a display timeout, **not**
+  evidence of how long the dialog stays open.
+- **Monitoring log** means the file is readable, not that `-condebug` is
+  active or that CS2 is currently writing to it. An old log can exist even
+  with logging disabled. If the path is missing or unreadable, the phone
+  reports a monitor error. Do not rely on this as the only match alert.
+- Phone browsers can suspend pages, block audio or vibration, or lose Wi-Fi.
+  The app cannot guarantee alerts when the screen is locked, the tab is
+  backgrounded, or the page is closed. No push service or screen sharing is
+  used.
+- The app does not read CS2 process memory, inject code, capture the screen,
+  or modify game files or Steam launch settings. You set the launch option
+  manually. It reads new console log entries locally and sends
+  only an event counter and monitor state to the phone.
+- It binds to all network interfaces by default and has no authentication or
+  TLS. Use it only on a trusted LAN; do not expose its port to the internet.
 
 ## Development
 
-```bash
-python test_cs2afk.py     # run the test suite (no real mouse needed)
-python cs2afk.py --dry-run  # log clicks instead of performing them
-```
-
-On non-Windows hosts it automatically runs in dry-run mode (CS2 is a Windows
-game; the real click path uses `ctypes.windll.user32` and is DPI-aware so
-display scaling can't shift the target).
+`python -m unittest -v` tests the monitor using temporary synthetic logs and
+exercises the HTTP API. `python cs2afk.py --log path/to/console.log` can be
+used to test a log file without CS2. Tests do not verify real CS2 behavior.
