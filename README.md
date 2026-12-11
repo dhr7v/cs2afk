@@ -58,3 +58,9 @@ Run `python cs2afk.py --dry-run` to test detection without sending clicks.
 `python -m unittest -v` runs the matcher and API tests using synthetic images
 and a fake mouse. The Windows capture and live CS2 behavior still require
 testing on a gaming PC.
+
+## Future Work
+- Authentication and Authorization
+- Reduce resource use and persistence
+- Heruristic Revamp
+- Two way updates for successful click
