@@ -1,120 +1,60 @@
 # cs2afk
 
-Remote **ACCEPT MATCH** button for Counter-Strike 2 — tap your phone, your PC clicks accept.
+An experimental phone button for accepting CS2 matches over a trusted local
+network. It uses no injection, game-memory access, screen sharing or Python
+packages. The app samples part of the screen **locally in memory**; it does
+not save or transmit images. The operating system may page memory or create
+crash dumps.
 
-A tiny, zero-dependency Python web server runs on your gaming PC and serves a
-mobile-friendly page to any device on your local network. Tapping the big
-button on your phone makes the PC perform **one OS-level mouse click** on
-CS2's ACCEPT button — at a preselected position that is **scaled to your
-current screen resolution automatically**.
+## Setup
 
-- **No injection** — never touches `cs2.exe`, its memory, or its files
-- **No screen share / screen capture** — nothing is read back, no background load
-- **Simple** — one file, one button, runs on the Python you already have
+1. Install Python 3 on the Windows gaming PC.
+2. Download the repository and run `run.bat` or `python cs2afk.py`.
+3. Keep CS2 visible and in the foreground. Windowed fullscreen / borderless
+   mode is recommended: exclusive fullscreen or overlays may prevent capture.
+4. On your phone, connected to the same trusted Wi-Fi, open the **full URL**
+   printed on the PC, including the part after `#`. Allow Python through the
+   Windows firewall on private networks if prompted.
+5. Tap **Enable sound**, keep the phone page open and awake, and queue. When
+   the app detects a candidate button, it attempts to sound/vibrate and
+   enables **ACCEPT MATCH**. Tap it to send one mouse click.
 
-## Why accept-only?
-
-As of Premier Season 5, map selection is a **nomination draw** (Team 1
-nominates 1 map, Team 2 nominates 2, Team 1 nominates 1, then CS2 randomly
-draws one of the four) — the old ban-down-to-one veto is gone, and the window
-is short and turn-based, so remote map clicking is no longer practical. The
-match-accept dialog is the one step that punishes being AFK, so that's what
-this solves. (Current Active Duty pool, verified from recent game-data
-tracks: Ancient, Anubis, Cache, Dust II, Inferno, Mirage, Nuke.)
+No Steam launch options or calibration are required. The button location is
+estimated from the current CS2 window, not a fixed desktop resolution. Close
+the app window or press Ctrl+C to stop it. A new access key is generated on
+each start; use the newly printed URL after restarting.
 
 ## How it works
 
-```
-phone browser ──HTTP (LAN)──► cs2afk.py on your PC ──Win32 mouse_event──► CS2
-```
+While a phone is connected and polling, the server samples a central part of
+the foreground CS2 window at most about once per second. It looks for a
+centered green rectangle matching the approximate size and color of the
+Accept button. The button must appear in two consecutive samples. On tap,
+the server samples again, checks the same window is still in the foreground
+and that the target belongs to that window, and sends at most one click per
+detected appearance. Pixel buffers are temporary and stay on the PC.
 
-1. `cs2afk.py` serves a webpage on your LAN (default port **8777**).
-2. The page has a big **ACCEPT MATCH** button (plus Arm/Disarm and Calibrate).
-3. Tapping it calls `POST /api/accept`; the server converts the stored
-   *normalized* coordinate (fraction of screen width/height) into pixels using
-   the **resolution at that moment**, moves the cursor there, and clicks once.
+**Detection is heuristic, not a guarantee.** Another green shape could be
+mistaken for the button; a CS2 update, display setting, overlay or capture
+failure could prevent detection. There remains a small race between checking
+and clicking. Do not rely on this app when an incorrect click would matter.
+A successful response means Windows received the click input, **not** that CS2
+accepted the match. Do not assume this use is permitted by any particular
+anti-cheat policy.
 
-Because coordinates are stored as fractions and multiplied by the live
-resolution on every tap, changing resolution (or GPU/driver updates shifting
-things) never breaks it.
+The phone browser can suspend the page, block audio/vibration, or lose Wi-Fi.
+Alerts are not reliable when the phone is locked, the tab is backgrounded,
+or the page is closed. Keep CS2 in the foreground and visible on the PC.
 
-## Setup (gaming PC, Windows)
+## Safety and development
 
-1. Install **Python 3** from python.org (tick *"Add python.exe to PATH"*).
-2. Download `cs2afk.py` (that's the whole app).
-3. Run it — double-click `run.bat`, or:
-   ```
-   python cs2afk.py
-   ```
-4. Allow it through the Windows firewall if prompted (private network).
-5. On your phone (same Wi-Fi), open the printed URL, e.g. `http://192.168.1.50:8777`.
+The phone URL contains a per-run secret. Anyone with it can control the
+button. The connection is plain HTTP, so only use a trusted LAN; do not
+expose the server to the internet or share the URL. The secret changes when
+the app restarts.
 
-Running = on. `Ctrl+C` (or closing the window) = off. There's also an
-**Arm/Disarm** toggle in the page as a safety.
-
-## One-time calibration (~10 seconds)
-
-The default target `(0.500, 0.610)` is a sensible 16:9 guess for the ACCEPT
-button, but make it exact:
-
-1. In CS2, get a match-ready dialog (or just hover where the ACCEPT button
-   appears — center of the screen modal).
-2. On the PC, **hover the mouse exactly over the ACCEPT button** (don't click).
-3. On the phone, tap **Calibrate**.
-
-The cursor position is saved to `config.json` as a normalized coordinate and
-used from then on at any resolution.
-
-## Files
-
-| file | purpose |
-|---|---|
-| `cs2afk.py` | the entire app (server + web UI + mouse control) |
-| `run.bat` | double-click launcher for Windows |
-| `config.json` | auto-created on first run; your calibrated position, port, armed state |
-| `test_cs2afk.py` | test suite (uses a fake mouse — no real clicks) |
-
-## config.json
-
-```json
-{
-  "accept": { "x": 0.5, "y": 0.6102 },
-  "port": 8777,
-  "enabled": true
-}
-```
-
-- `accept.x / accept.y` — normalized target (0–1 fraction of width/height). Edit by hand or via Calibrate.
-- `port` — server port (CLI `--port` overrides).
-- `enabled` — armed state; when `false`, `/api/accept` is refused with 409.
-
-## HTTP API
-
-| route | method | effect |
-|---|---|---|
-| `/` | GET | the mobile web UI |
-| `/api/status` | GET | enabled flag, resolution, normalized + pixel target |
-| `/api/accept` | POST | click the accept position (409 if disarmed) |
-| `/api/toggle` | POST | flip armed/disarmed (persisted) |
-| `/api/calibrate` | POST | save the current cursor position as the target |
-| `/api/pos` | GET | live cursor position + resolution (debugging) |
-
-## Safety / anti-cheat notes
-
-- The only thing sent to the OS is a `SetCursorPos` + `mouse_event` left-click —
-  the same class of input as AutoHotkey or an Elgato Stream Deck macro. The
-  CS2 process is never opened, read, or written.
-- The server binds to all interfaces so your phone can reach it. Anyone on
-  your network can tap the button — fine at home; don't run it on networks
-  you don't trust.
-
-## Development
-
-```bash
-python test_cs2afk.py     # run the test suite (no real mouse needed)
-python cs2afk.py --dry-run  # log clicks instead of performing them
-```
-
-On non-Windows hosts it automatically runs in dry-run mode (CS2 is a Windows
-game; the real click path uses `ctypes.windll.user32` and is DPI-aware so
-display scaling can't shift the target).
+Run `python cs2afk.py --dry-run` to test detection without sending clicks.
+`--host` and `--port` override the listen address and port (default 8777).
+`python -m unittest -v` runs the matcher and API tests using synthetic images
+and a fake mouse. The Windows capture and live CS2 behavior still require
+testing on a gaming PC.

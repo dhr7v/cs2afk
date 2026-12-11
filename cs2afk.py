@@ -1,395 +1,372 @@
 #!/usr/bin/env python3
-"""cs2afk - remote "Accept Match" button for Counter-Strike 2.
-
-A tiny zero-dependency web server that runs on your gaming PC and serves a
-mobile-friendly page to any device on your local network. Tapping the button
-on your phone makes the PC perform a single OS-level mouse click on CS2's
-ACCEPT button, at a preselected position scaled to the current screen
-resolution.
-
-No injection, no reading of CS2 memory, no screen capture: just one
-synthetic mouse click per tap (the same class of input as AutoHotkey or a
-Stream Deck macro).
-
-Usage:
-    python cs2afk.py [--port 8777] [--host 0.0.0.0] [--dry-run]
-
-Then open the printed URL on your phone (same network).
-"""
+"""Local phone control for a CS2 match-ready button."""
 
 import argparse
-import ctypes
 import json
+import secrets
+import socket
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
-VERSION = "1.0.0"
+from windows_capture import WindowsCapture
+
+VERSION = "2.0.0"
 DEFAULT_PORT = 8777
-CONFIG_PATH = Path(__file__).resolve().with_name("config.json")
-
-# Default normalized position of CS2's ACCEPT button (fraction of screen
-# width/height). Works as a starting point on 16:9; run one calibration
-# from the web page to make it exact for your setup.
-DEFAULT_CONFIG = {
-    "accept": {"x": 0.500, "y": 0.610},
-    "port": DEFAULT_PORT,
-    "enabled": True,
-}
+MIN_SAMPLE_INTERVAL = 0.75
+MAX_SAMPLE_AGE = 2.5
 
 
-# --------------------------------------------------------------------------
-# Mouse backends
-# --------------------------------------------------------------------------
+class UnavailableCapture:
+    dry_run = False
 
-class WindowsMouse:
-    """Real mouse control via Win32 (physical pixels, DPI-aware)."""
+    def probe(self):
+        raise RuntimeError("Screen detection requires Windows.")
 
-    def __init__(self):
-        user32 = ctypes.windll.user32
-        # Make sure coordinates are physical pixels so that measurement,
-        # calibration and clicking all agree regardless of display scaling.
+    def click(self, target):
+        raise RuntimeError("Screen detection requires Windows.")
+
+
+def same_target(a, b):
+    return (a is not None and b is not None and a.window == b.window
+            and abs(a.x - b.x) <= 20 and abs(a.y - b.y) <= 20)
+
+
+class VisualGate:
+    """Require two stable observations and recheck before each single click."""
+
+    def __init__(self, backend):
+        self.backend = backend
+        self.lock = threading.Lock()
+        self.monitor_id = secrets.token_hex(8)
+        self.event_id = 0
+        self.last_sample = None
+        self.target = None
+        self.confirmations = 0
+        self.absent_samples = 0
+        self.ready = False
+        self.consumed = False
+        self.error = None
+
+    def _sample(self, force=False):
+        now = time.monotonic()
+        if not force and self.last_sample is not None and now - self.last_sample < MIN_SAMPLE_INTERVAL:
+            return
+        self.last_sample = now
         try:
-            user32.SetProcessDPIAware()
-        except Exception:
-            pass
-        self._u = user32
+            target = self.backend.probe()
+        except (OSError, RuntimeError) as exc:
+            self.error = str(exc)
+            self.target = None
+            self.confirmations = 0
+            self.ready = False
+            self.absent_samples = 0
+            return
+        self.error = None
+        if target is None:
+            self.target = None
+            self.confirmations = 0
+            self.ready = False
+            self.absent_samples += 1
+            if self.absent_samples >= 2:
+                self.consumed = False
+            return
+        self.absent_samples = 0
+        if self.consumed:
+            self.target = target
+            self.ready = False
+            return
+        if same_target(self.target, target):
+            self.confirmations += 1
+        else:
+            self.confirmations = 1
+            self.ready = False
+        self.target = target
+        if self.confirmations >= 2 and not self.ready:
+            self.event_id += 1
+            self.ready = True
 
-    def resolution(self):
-        return self._u.GetSystemMetrics(0), self._u.GetSystemMetrics(1)
-
-    def position(self):
-        class POINT(ctypes.Structure):
-            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
-        pt = POINT()
-        self._u.GetCursorPos(ctypes.byref(pt))
-        return pt.x, pt.y
-
-    def click(self, x, y):
-        self._u.SetCursorPos(int(x), int(y))
-        time.sleep(0.03)
-        self._u.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
-        time.sleep(0.03)
-        self._u.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
-
-
-class DryRunMouse:
-    """Fallback backend: logs instead of clicking.
-
-    Used automatically off-Windows (dev machines) and with --dry-run.
-    """
-
-    def __init__(self, width=1920, height=1080):
-        self._res = (width, height)
-        self._pos = (width // 2, height // 2)
-        self.clicks = []  # (x, y) history, handy for tests
-
-    def resolution(self):
-        return self._res
-
-    def position(self):
-        return self._pos
-
-    def set_position(self, x, y):
-        self._pos = (x, y)
-
-    def click(self, x, y):
-        self._pos = (int(x), int(y))
-        self.clicks.append((int(x), int(y)))
-        print(f"[dry-run] would click at ({int(x)}, {int(y)})")
-
-
-# --------------------------------------------------------------------------
-# Application state
-# --------------------------------------------------------------------------
-
-class AppState:
-    def __init__(self, mouse, config_path=CONFIG_PATH, dry_run=False):
-        self.mouse = mouse
-        self.dry_run = dry_run
-        self.config_path = Path(config_path)
-        self.lock = threading.Lock()  # serialize mouse operations
-        self.config = self._load_config()
-
-    def _load_config(self):
-        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-        try:
-            on_disk = json.loads(self.config_path.read_text())
-            if isinstance(on_disk, dict):
-                cfg.update({k: v for k, v in on_disk.items() if k in cfg or k == "accept"})
-                if isinstance(on_disk.get("accept"), dict):
-                    cfg["accept"] = {
-                        "x": float(on_disk["accept"]["x"]),
-                        "y": float(on_disk["accept"]["y"]),
-                    }
-        except FileNotFoundError:
-            self._save(cfg)
-        except Exception as exc:
-            print(f"[!] could not parse {self.config_path}: {exc}; using defaults")
-        return cfg
-
-    def _save(self, cfg=None):
-        self.config_path.write_text(json.dumps(cfg or self.config, indent=2))
-
-    @property
-    def enabled(self):
-        return bool(self.config.get("enabled", True))
-
-    def set_enabled(self, value):
-        self.config["enabled"] = bool(value)
-        self._save()
-
-    def accept_pixels(self):
-        """Normalized accept coords -> current-resolution pixel coords."""
-        w, h = self.mouse.resolution()
-        return round(self.config["accept"]["x"] * w), round(self.config["accept"]["y"] * h)
-
-    def accept_click(self):
+    def snapshot(self):
         with self.lock:
-            x, y = self.accept_pixels()
-            self.mouse.click(x, y)
-            return x, y
+            self._sample()
+            return {
+                "monitor": "error" if self.error else "watching",
+                "error": self.error,
+                "monitor_id": self.monitor_id,
+                "event_id": self.event_id,
+                "can_accept": self.ready,
+                "dry_run": self.backend.dry_run,
+            }
 
-    def calibrate(self):
-        """Store the current cursor position as the accept position."""
+    def accept(self, event_id):
         with self.lock:
-            cx, cy = self.mouse.position()
-            w, h = self.mouse.resolution()
-            self.config["accept"] = {"x": round(cx / w, 4), "y": round(cy / h, 4)}
-            self._save()
-            return self.config["accept"], (cx, cy), (w, h)
+            if (not self.ready or self.event_id != event_id or self.last_sample is None
+                    or time.monotonic() - self.last_sample > MAX_SAMPLE_AGE):
+                raise ValueError("The detected button is no longer available.")
+            previous = self.target
+            self._sample(force=True)
+            if self.error:
+                raise RuntimeError(self.error)
+            if not self.ready or not same_target(previous, self.target) or self.event_id != event_id:
+                raise ValueError("The button could not be verified again.")
+            self.consumed = True
+            self.ready = False
+            try:
+                self.backend.click(self.target)
+            except (OSError, RuntimeError):
+                self.target = None
+                self.confirmations = 0
+                raise
+            return self.backend.dry_run
 
-
-# --------------------------------------------------------------------------
-# Web page (mobile-first, no external assets)
-# --------------------------------------------------------------------------
 
 PAGE = """<!DOCTYPE html>
-<html lang="en">
-<head>
+<html lang="en"><head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>cs2afk</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; touch-action: manipulation; }
-  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,sans-serif;
          background:#10151c; color:#e8eef5; min-height:100vh; display:flex;
          flex-direction:column; align-items:center; padding:24px 16px; gap:20px; }
-  h1 { font-size:20px; letter-spacing:2px; margin:8px 0 0; font-weight:700; }
+  h1 { font-size:20px; letter-spacing:2px; margin:8px 0 0; }
   .pill { padding:6px 14px; border-radius:999px; font-size:13px; font-weight:600; }
-  .on  { background:#173b22; color:#5ee08a; border:1px solid #2c7a47; }
+  .on { background:#173b22; color:#5ee08a; border:1px solid #2c7a47; }
   .off { background:#3b1d1d; color:#ff8585; border:1px solid #7a2c2c; }
-  #accept { width:100%; max-width:420px; height:140px; font-size:28px; font-weight:800;
-            letter-spacing:1px; color:#08130b; background:linear-gradient(180deg,#5ee08a,#37b566);
-            border:none; border-radius:16px; box-shadow:0 6px 24px rgba(55,181,102,.35); }
-  #accept:active { transform:scale(.97); }
-  #accept:disabled { filter:grayscale(1) brightness(.6); box-shadow:none; }
-  .row { display:flex; gap:12px; width:100%; max-width:420px; }
-  .btn { flex:1; padding:14px; font-size:15px; font-weight:600; color:#e8eef5;
-         background:#1c2632; border:1px solid #2d3c4d; border-radius:12px; }
-  .btn:active { transform:scale(.97); }
-  .card { width:100%; max-width:420px; background:#161e28; border:1px solid #263343;
-          border-radius:12px; padding:14px 16px; font-size:13px; line-height:1.7; }
-  .card b { color:#9fc7ff; }
-  #toast { min-height:22px; font-size:14px; color:#5ee08a; }
-  code { background:#0b0f14; padding:1px 6px; border-radius:6px; }
-</style>
-</head>
+  #alert, .card, .row { width:100%; max-width:420px; }
+  #alert { padding:24px 20px; font-size:20px; text-align:center; font-weight:700;
+           border-radius:16px; background:#1c2632; border:1px solid #2d3c4d; }
+  #alert.found { background:#795600; border-color:#ffcf56; color:#fff5d5; }
+  button { border-radius:12px; cursor:pointer; font-weight:700; }
+  #accept { width:100%; max-width:420px; padding:32px 12px; font-size:24px;
+            color:#08130b; background:#5ee08a; border:0; }
+  #accept:disabled { filter:grayscale(1) brightness(.6); }
+  .btn { width:100%; padding:14px; font-size:15px; color:#e8eef5;
+         background:#1c2632; border:1px solid #2d3c4d; }
+  .card { background:#161e28; border:1px solid #263343; border-radius:12px;
+          padding:14px 16px; font-size:13px; line-height:1.6; }
+</style></head>
 <body>
-  <h1>CS2AFK</h1>
-  <div id="pill" class="pill off">...</div>
-
-  <button id="accept">ACCEPT MATCH</button>
-  <div id="toast"></div>
-
-  <div class="row">
-    <button class="btn" id="toggle">Arm / Disarm</button>
-    <button class="btn" id="calibrate">Calibrate</button>
-  </div>
-
-  <div class="card">
-    <b>Calibrate once:</b> on the PC, hover the mouse exactly over CS2's
-    <b>ACCEPT</b> button, then tap <b>Calibrate</b> here. The position is
-    stored as a fraction of your resolution and re-scaled automatically.
-  </div>
-
-  <div class="card" id="info">loading...</div>
-
+<h1>CS2AFK</h1>
+<div id="pill" class="pill off">CONNECTING</div>
+<div id="alert" role="status" aria-live="polite">Connecting...</div>
+<button id="accept" disabled>ACCEPT MATCH</button>
+<div class="row"><button class="btn" id="sound">Enable sound</button></div>
+<div class="card">Keep this page open, your phone awake and CS2 in the foreground.
+The app samples part of the screen locally; images are not sent or saved.
+Detection is approximate and a click does not confirm acceptance.</div>
+<div class="card" id="info"></div>
 <script>
 const $ = id => document.getElementById(id);
-
-async function api(path) {
-  const r = await fetch(path, {method: path.startsWith('/api/') && path !== '/api/status' && path !== '/api/pos' ? 'POST' : 'GET', cache: 'no-store'});
-  return r.json();
+let key = location.hash.slice(1);
+if (key) {
+  sessionStorage.setItem('cs2afk-key', key);
+  history.replaceState(null, '', location.pathname);
+} else {
+  key = sessionStorage.getItem('cs2afk-key') || '';
 }
+let audio;
+let seenEvent = '';
+let currentEvent = null;
+let posting = false;
+let hasAccepted = false;
+let dryRunResult = false;
+let message = '';
 
-function toast(msg, bad) {
-  $('toast').textContent = msg;
-  $('toast').style.color = bad ? '#ff8585' : '#5ee08a';
-  setTimeout(() => { $('toast').textContent = ''; }, 4000);
+function beep() {
+  if (!audio || audio.state !== 'running') return;
+  const osc = audio.createOscillator(), gain = audio.createGain();
+  osc.frequency.value = 880;
+  gain.gain.value = 0.15;
+  osc.connect(gain).connect(audio.destination);
+  osc.start();
+  osc.stop(audio.currentTime + 0.5);
 }
-
-async function refresh() {
+$('sound').onclick = async () => {
   try {
-    const s = await fetch('/api/status', {cache: 'no-store'}).then(r => r.json());
-    $('pill').textContent = s.enabled ? 'ARMED' : 'DISARMED';
-    $('pill').className = 'pill ' + (s.enabled ? 'on' : 'off');
-    $('accept').disabled = !s.enabled;
-    $('info').innerHTML =
-      'Resolution: <code>' + s.resolution.join(' x ') + '</code><br>' +
-      'Target: <code>' + s.accept_pixels.join(', ') + ' px</code> ' +
-      '(norm ' + s.accept_normalized.x + ', ' + s.accept_normalized.y + ')' +
-      (s.dry_run ? '<br><b>dry-run mode: no real clicks</b>' : '');
-  } catch (e) { $('pill').textContent = 'SERVER UNREACHABLE'; }
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    if (!Audio) throw new Error('Audio is not supported');
+    audio = audio || new Audio();
+    await audio.resume();
+    if (audio.state !== 'running') throw new Error('Audio is blocked');
+    $('sound').textContent = 'Sound enabled';
+    beep();
+  } catch (e) { $('info').textContent = 'Could not enable sound: ' + e.message; }
+};
+
+async function request(path, options = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    const response = await fetch(path, {...options, cache:'no-store',
+      headers:{'X-CS2AFK-Key':key, ...(options.headers || {})}, signal:controller.signal});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'Request failed');
+    return result;
+  } finally { clearTimeout(timer); }
 }
 
 $('accept').onclick = async () => {
+  if (posting || currentEvent === null) return;
+  posting = true;
   $('accept').disabled = true;
   try {
-    const r = await api('/api/accept');
-    if (r.ok) toast('Clicked at ' + r.pixel.join(', ') + (r.dry_run ? ' (dry-run)' : ''));
-    else toast(r.error || 'failed', true);
-  } catch (e) { toast('request failed', true); }
-  refresh();
+    const result = await request('/api/accept', {method:'POST',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify({event_id:currentEvent})});
+    hasAccepted = true;
+    dryRunResult = result.dry_run;
+    message = result.dry_run
+      ? 'Dry run: no click sent.' : 'Click sent. CS2 acceptance is not confirmed.';
+    $('info').textContent = message;
+  } catch (e) { message = e.message; $('info').textContent = message; }
+  finally { posting = false; }
 };
 
-$('toggle').onclick = async () => { await api('/api/toggle'); refresh(); };
-
-$('calibrate').onclick = async () => {
-  const r = await api('/api/calibrate');
-  if (r.ok) toast('Saved: ' + r.normalized.x + ', ' + r.normalized.y);
-  else toast(r.error || 'failed', true);
-  refresh();
-};
-
+async function refresh() {
+  try {
+    const s = await request('/api/status');
+    $('pill').textContent = s.monitor === 'watching' ? 'MONITORING' : 'MONITOR ERROR';
+    $('pill').className = 'pill ' + (s.monitor === 'watching' ? 'on' : 'off');
+    const eventKey = s.monitor_id + ':' + s.event_id;
+    if (s.can_accept && eventKey !== seenEvent) {
+      seenEvent = eventKey;
+      hasAccepted = false;
+      message = '';
+      beep();
+      if (navigator.vibrate) navigator.vibrate([300, 150, 300]);
+    }
+    currentEvent = s.can_accept ? s.event_id : null;
+    $('accept').disabled = !s.can_accept || posting;
+    $('alert').className = s.can_accept ? 'found' : '';
+    $('alert').textContent = s.error ? 'Screen monitor unavailable' :
+      s.can_accept ? 'Possible match found!' :
+      (hasAccepted ? (dryRunResult ? 'Dry run complete' : 'Click sent — check CS2') :
+      'Waiting for an Accept button');
+    if (s.error) $('info').textContent = s.error;
+    else if (!posting) $('info').textContent = message || (s.dry_run
+      ? 'Dry run: no clicks will be sent.' : 'CS2 must be visible and in the foreground.');
+  } catch (e) {
+    currentEvent = null;
+    $('accept').disabled = true;
+    $('pill').textContent = 'DISCONNECTED';
+    $('pill').className = 'pill off';
+    $('alert').className = '';
+    $('alert').textContent = 'Cannot monitor';
+    $('info').textContent = e.message;
+  }
+  setTimeout(refresh, 1000);
+}
 refresh();
-setInterval(refresh, 5000);
-</script>
-</body>
-</html>
+</script></body></html>
 """
 
 
-# --------------------------------------------------------------------------
-# HTTP server
-# --------------------------------------------------------------------------
-
 class Handler(BaseHTTPRequestHandler):
-    state: AppState = None  # set by serve()
+    gate = None
+    key = None
     protocol_version = "HTTP/1.1"
 
-    # -- helpers ----------------------------------------------------------
-    def _send(self, code, body, ctype="application/json"):
+    def _send(self, code, body, content_type="application/json"):
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(code)
-        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(data)
 
-    def _json(self, obj, code=200):
-        self._send(code, obj)
+    def log_message(self, fmt, *args):
+        if self.path != "/api/status":
+            sys.stderr.write("[http] %s\n" % (fmt % args))
 
-    def log_message(self, fmt, *args):  # quieter logging
-        sys.stderr.write("[http] %s\n" % (fmt % args))
+    def _authorized(self):
+        supplied = self.headers.get("X-CS2AFK-Key", "")
+        try:
+            return bool(self.key and secrets.compare_digest(supplied, self.key))
+        except TypeError:
+            return False
 
-    # -- routes -----------------------------------------------------------
     def do_GET(self):
-        if self.path == "/" or self.path.startswith("/index"):
+        if self.path == "/":
             self._send(200, PAGE.encode(), "text/html; charset=utf-8")
         elif self.path == "/api/status":
-            s = self.state
-            self._json({
-                "ok": True,
-                "enabled": s.enabled,
-                "dry_run": s.dry_run,
-                "platform": sys.platform,
-                "resolution": list(s.mouse.resolution()),
-                "accept_normalized": s.config["accept"],
-                "accept_pixels": list(s.accept_pixels()),
-            })
-        elif self.path == "/api/pos":
-            x, y = self.state.mouse.position()
-            w, h = self.state.mouse.resolution()
-            self._json({"ok": True, "cursor": [x, y], "resolution": [w, h],
-                        "normalized": [round(x / w, 4), round(y / h, 4)]})
+            if not self._authorized():
+                self._send(401, {"error": "Open the URL printed on the PC."})
+                return
+            self._send(200, {"ok": True, **self.gate.snapshot()})
         elif self.path == "/favicon.ico":
             self._send(204, b"")
         else:
-            self._json({"ok": False, "error": "not found"}, 404)
+            self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        if self.path == "/api/accept":
-            if not self.state.enabled:
-                self._json({"ok": False, "error": "disarmed - enable it first"}, 409)
-                return
-            x, y = self.state.accept_click()
-            print(f"[click] accept at ({x}, {y})")
-            self._json({"ok": True, "pixel": [x, y], "dry_run": self.state.dry_run})
-        elif self.path == "/api/toggle":
-            self.state.set_enabled(not self.state.enabled)
-            print(f"[state] enabled = {self.state.enabled}")
-            self._json({"ok": True, "enabled": self.state.enabled})
-        elif self.path == "/api/calibrate":
-            norm, cursor, res = self.state.calibrate()
-            print(f"[calibrate] cursor={cursor} res={res} -> {norm}")
-            self._json({"ok": True, "normalized": norm, "cursor": list(cursor),
-                        "resolution": list(res)})
-        else:
-            self._json({"ok": False, "error": "not found"}, 404)
+        self.close_connection = True
+        if self.path != "/api/accept":
+            self._send(404, {"error": "not found"})
+            return
+        if not self._authorized():
+            self._send(401, {"error": "Open the URL printed on the PC."})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 128:
+                raise ValueError("Invalid request length.")
+            request = json.loads(self.rfile.read(length))
+            if not isinstance(request, dict) or type(request.get("event_id")) is not int:
+                raise ValueError("Invalid event ID.")
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+            self._send(400, {"error": "Invalid request."})
+            return
+        try:
+            dry_run = self.gate.accept(request["event_id"])
+        except ValueError as exc:
+            self._send(409, {"error": str(exc)})
+            return
+        except (OSError, RuntimeError) as exc:
+            self._send(503, {"error": str(exc)})
+            return
+        self._send(200, {"ok": True, "dry_run": dry_run})
 
 
-# --------------------------------------------------------------------------
-# Entry point
-# --------------------------------------------------------------------------
-
-def lan_urls(port):
-    urls = {f"http://localhost:{port}"}
+def lan_urls(port, key):
+    urls = {f"http://localhost:{port}/#{key}"}
     try:
-        import socket
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("192.0.2.1", 80))  # no traffic is actually sent
-            urls.add(f"http://{s.getsockname()[0]}:{port}")
-    except Exception:
-        pass
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 80))
+            urls.add(f"http://{sock.getsockname()[0]}:{port}/#{key}")
+    except OSError as exc:
+        print(f"[!] Could not determine LAN address: {exc}", file=sys.stderr)
     return sorted(urls)
 
 
-def make_mouse(dry_run):
-    if not dry_run and sys.platform == "win32":
-        return WindowsMouse(), False
-    if not dry_run:
-        print("[!] non-Windows host detected - running in dry-run mode (no real clicks)")
-    return DryRunMouse(), True
-
-
-def serve(state, host, port):
-    Handler.state = state
+def serve(gate, host, port):
+    Handler.gate = gate
+    Handler.key = secrets.token_urlsafe(16)
     httpd = ThreadingHTTPServer((host, port), Handler)
-    print(f"cs2afk v{VERSION} listening on port {port}")
-    for url in lan_urls(port):
-        print(f"  -> {url}")
-    print("Open one of these URLs on your phone (same network). Ctrl+C to stop.")
-    httpd.serve_forever()
+    try:
+        print(f"cs2afk v{VERSION} listening on port {httpd.server_port}")
+        for url in lan_urls(httpd.server_port, Handler.key):
+            print(f"  -> {url}")
+        print("Open the full URL on your phone. Ctrl+C to stop.")
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()
 
 
 def main():
-    ap = argparse.ArgumentParser(description="cs2afk - remote CS2 accept button")
-    ap.add_argument("--host", default="0.0.0.0")
-    ap.add_argument("--port", type=int, default=None)
-    ap.add_argument("--dry-run", action="store_true",
-                    help="log clicks instead of performing them")
-    args = ap.parse_args()
-
-    mouse, dry = make_mouse(args.dry_run)
-    state = AppState(mouse, dry_run=dry or args.dry_run)
-    port = args.port or int(state.config.get("port", DEFAULT_PORT))
+    parser = argparse.ArgumentParser(description="CS2 local phone match-accept button")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--dry-run", action="store_true", help="detect without clicking")
+    args = parser.parse_args()
+    backend = WindowsCapture(args.dry_run) if sys.platform == "win32" else UnavailableCapture()
     try:
-        serve(state, args.host, port)
+        serve(VisualGate(backend), args.host, args.port)
     except KeyboardInterrupt:
         print("\nbye")
 

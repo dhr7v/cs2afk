@@ -1,152 +1,245 @@
 #!/usr/bin/env python3
-"""Tests for cs2afk: endpoint behavior and resolution-scaling math.
-
-Run:  python test_cs2afk.py
-Works on any OS - uses the DryRunMouse backend, no real clicks.
-"""
+"""Screen matcher, click-gate and HTTP tests; no real screen capture."""
 
 import http.client
 import json
-import tempfile
 import threading
 import unittest
-from pathlib import Path
+from http.server import ThreadingHTTPServer
 
-from cs2afk import AppState, DryRunMouse, Handler
+from cs2afk import Handler, MAX_SAMPLE_AGE, VisualGate
+from windows_capture import Target, WindowsCapture, find_button
 
 
-class ServerFixture(unittest.TestCase):
-    """Spin up a real HTTP server on an ephemeral port with a fake mouse."""
+class FakeCapture:
+    dry_run = False
 
-    @classmethod
-    def setUpClass(cls):
-        cls.tmp = tempfile.TemporaryDirectory()
-        cfg = Path(cls.tmp.name) / "config.json"
-        # Fake 2560x1440 screen; accept at the default 0.5 / 0.61.
-        cls.mouse = DryRunMouse(2560, 1440)
-        cls.state = AppState(cls.mouse, config_path=cfg, dry_run=True)
-        cls.state.config["port"] = 0
-        Handler.state = cls.state
-        from http.server import ThreadingHTTPServer
-        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        cls.port = cls.httpd.server_address[1]
-        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
-        cls.thread.start()
+    def __init__(self):
+        self.target = None
+        self.clicks = []
+        self.probes = 0
+        self.error = None
 
-    @classmethod
-    def tearDownClass(cls):
-        cls.httpd.shutdown()
-        cls.thread.join()
-        cls.tmp.cleanup()
+    def probe(self):
+        self.probes += 1
+        if self.error:
+            raise RuntimeError(self.error)
+        return self.target
 
-    def request(self, method, path):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        conn.request(method, path)
-        resp = conn.getresponse()
-        body = resp.read()
-        conn.close()
-        return resp.status, body
+    def click(self, target):
+        self.clicks.append(target)
 
-    def get_json(self, path, method="GET"):
-        status, body = self.request(method, path)
-        return status, json.loads(body)
+
+def sample(gate):
+    gate.last_sample = None
+    return gate.snapshot()
+
+
+def image(width, height, rectangles):
+    pixels = bytearray(width * height * 4)
+    for left, top, rect_width, rect_height, color in rectangles:
+        row = bytes(color) * rect_width
+        for y in range(top, top + rect_height):
+            start = (y * width + left) * 4
+            pixels[start:start + len(row)] = row
+    return pixels
+
+
+class MatcherTests(unittest.TestCase):
+    def test_detects_centered_green_button(self):
+        pixels = image(600, 500, [(210, 180, 180, 48, (81, 182, 53, 255))])
+        x, y = find_button(pixels, 600, 500, 4)
+        self.assertAlmostEqual(x, 300, delta=4)
+        self.assertAlmostEqual(y, 204, delta=4)
+
+    def test_detects_button_with_dark_text_gaps(self):
+        pixels = image(600, 500, [
+            (210, 180, 180, 48, (81, 182, 53, 255)),
+            (240, 190, 25, 28, (8, 59, 18, 255)),
+            (280, 190, 25, 28, (8, 59, 18, 255)),
+            (320, 190, 25, 28, (8, 59, 18, 255)),
+        ])
+        self.assertIsNotNone(find_button(pixels, 600, 500, 4))
+
+    def test_rejects_non_green_off_center_or_non_button_regions(self):
+        cases = [
+            [(210, 180, 180, 48, (81, 100, 53, 255))],
+            [(0, 180, 100, 40, (81, 182, 53, 255))],
+            [(250, 150, 100, 100, (81, 182, 53, 255))],
+            [],
+        ]
+        for rectangles in cases:
+            with self.subTest(rectangles=rectangles):
+                self.assertIsNone(find_button(image(600, 500, rectangles), 600, 500, 4))
+
+
+class GateTests(unittest.TestCase):
+    def setUp(self):
+        self.backend = FakeCapture()
+        self.gate = VisualGate(self.backend)
+        self.target = Target(123, 960, 450)
+
+    def ready(self):
+        self.backend.target = self.target
+        self.assertFalse(sample(self.gate)["can_accept"])
+        state = sample(self.gate)
+        self.assertTrue(state["can_accept"])
+        return state["event_id"]
+
+    def test_requires_two_stable_observations_and_only_one_click(self):
+        event = self.ready()
+        self.assertFalse(self.gate.accept(event))
+        self.assertEqual(self.backend.clicks, [self.target])
+        self.assertFalse(sample(self.gate)["can_accept"])
+        with self.assertRaises(ValueError):
+            self.gate.accept(event)
+        self.assertEqual(self.backend.clicks, [self.target])
+
+    def test_click_rechecks_target_and_foreground(self):
+        event = self.ready()
+        self.backend.target = None
+        with self.assertRaises(ValueError):
+            self.gate.accept(event)
+        self.assertEqual(self.backend.clicks, [])
+
+    def test_moved_target_expired_event_and_stale_sample_rejected(self):
+        event = self.ready()
+        with self.assertRaises(ValueError):
+            self.gate.accept(event + 1)
+        self.gate.last_sample -= MAX_SAMPLE_AGE + 1
+        with self.assertRaises(ValueError):
+            self.gate.accept(event)
+        self.gate.last_sample = None
+        sample(self.gate)
+        self.backend.target = Target(123, 1040, 450)
+        with self.assertRaises(ValueError):
+            self.gate.accept(event)
+        self.assertEqual(self.backend.clicks, [])
+
+    def test_disappearance_rearms_for_a_new_button(self):
+        event = self.ready()
+        self.gate.accept(event)
+        self.backend.target = None
+        sample(self.gate)
+        sample(self.gate)
+        self.backend.target = self.target
+        self.assertFalse(sample(self.gate)["can_accept"])
+        state = sample(self.gate)
+        self.assertTrue(state["can_accept"])
+        self.assertGreater(state["event_id"], event)
+
+    def test_capture_error_is_reported_and_blocks_click(self):
+        event = self.ready()
+        self.backend.error = "capture failed"
+        state = sample(self.gate)
+        self.assertEqual(state["error"], "capture failed")
+        self.assertFalse(state["can_accept"])
+        with self.assertRaises(ValueError):
+            self.gate.accept(event)
+
+
+class WindowsInputTests(unittest.TestCase):
+    class FakeUser:
+        def __init__(self):
+            self.foreground = 123
+            self.point_window = 123
+            self.sent = []
+
+        def GetForegroundWindow(self):
+            return self.foreground
+
+        def WindowFromPoint(self, point):
+            return self.point_window
+
+        def GetAncestor(self, window, kind):
+            return window
+
+        def SetCursorPos(self, x, y):
+            return 1
+
+        def SendInput(self, count, inputs, size):
+            self.sent.append(count)
+            return count
 
     def setUp(self):
-        self.state.set_enabled(True)
-        self.state.config["accept"] = {"x": 0.5, "y": 0.61}
-        self.mouse.clicks.clear()
-        self.mouse._res = (2560, 1440)
+        self.capture = WindowsCapture.__new__(WindowsCapture)
+        self.capture.user = self.FakeUser()
+        self.capture.dry_run = False
+        self.target = Target(123, 960, 450)
+
+    def test_sends_click_only_on_foreground_game(self):
+        self.capture.click(self.target)
+        self.assertEqual(self.capture.user.sent, [2])
+
+    def test_rejects_lost_focus_or_covering_window(self):
+        self.capture.user.foreground = 456
+        with self.assertRaises(RuntimeError):
+            self.capture.click(self.target)
+        self.capture.user.foreground = 123
+        self.capture.user.point_window = 456
+        with self.assertRaises(RuntimeError):
+            self.capture.click(self.target)
+        self.assertEqual(self.capture.user.sent, [])
+
+    def test_dry_run_never_sends_input(self):
+        self.capture.dry_run = True
+        self.capture.click(self.target)
+        self.assertEqual(self.capture.user.sent, [])
 
 
-class TestEndpoints(ServerFixture):
+class HTTPTests(unittest.TestCase):
+    def setUp(self):
+        self.backend = FakeCapture()
+        self.gate = VisualGate(self.backend)
+        Handler.gate = self.gate
+        Handler.key = "test-key"
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever)
+        self.thread.start()
+        self.addCleanup(self.close_server)
 
-    def test_page_served(self):
-        status, body = self.request("GET", "/")
-        self.assertEqual(status, 200)
-        self.assertIn(b"ACCEPT MATCH", body)
+    def close_server(self):
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
 
-    def test_status_reports_resolution_and_target(self):
-        status, s = self.get_json("/api/status")
-        self.assertEqual(status, 200)
-        self.assertTrue(s["enabled"])
-        self.assertEqual(s["resolution"], [2560, 1440])
-        # 0.5*2560 = 1280, 0.61*1440 = 878.4 -> 878
-        self.assertEqual(s["accept_pixels"], [1280, 878])
-        self.assertEqual(s["accept_normalized"], {"x": 0.5, "y": 0.61})
-
-    def test_accept_clicks_at_scaled_pixels(self):
-        status, r = self.get_json("/api/accept", "POST")
-        self.assertEqual(status, 200)
-        self.assertTrue(r["ok"])
-        self.assertEqual(r["pixel"], [1280, 878])
-        self.assertEqual(self.mouse.clicks, [(1280, 878)])
-
-    def test_accept_scales_to_current_resolution(self):
-        # Simulate the user switching to a 1920x1080 display.
-        self.mouse._res = (1920, 1080)
+    def request(self, method, path, key=None, body=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+        headers = {"X-CS2AFK-Key": key} if key else {}
         try:
-            status, r = self.get_json("/api/accept", "POST")
-            self.assertEqual(status, 200)
-            self.assertEqual(r["pixel"], [960, 659])  # 0.5*1920, 0.61*1080=658.8->659
-            self.assertEqual(self.mouse.clicks, [(960, 659)])
+            conn.request(method, path, body=body, headers=headers)
+            response = conn.getresponse()
+            return response.status, response.read()
         finally:
-            self.mouse._res = (2560, 1440)
+            conn.close()
 
-    def test_accept_blocked_when_disarmed(self):
-        self.state.set_enabled(False)
-        status, r = self.get_json("/api/accept", "POST")
-        self.assertEqual(status, 409)
-        self.assertFalse(r["ok"])
-        self.assertEqual(self.mouse.clicks, [])
+    def test_unauthorized_requests_cannot_probe_or_click(self):
+        self.assertEqual(self.request("GET", "/api/status")[0], 401)
+        self.assertEqual(self.request("POST", "/api/accept", body='{"event_id":1}')[0], 401)
+        self.assertEqual(self.backend.probes, 0)
+        self.assertEqual(self.backend.clicks, [])
 
-    def test_toggle_flips_and_persists(self):
-        status, r = self.get_json("/api/toggle", "POST")
+    def test_page_and_authorized_click(self):
+        status, page = self.request("GET", "/")
         self.assertEqual(status, 200)
-        self.assertFalse(r["enabled"])
-        # persisted to config.json
-        on_disk = json.loads(self.state.config_path.read_text())
-        self.assertFalse(on_disk["enabled"])
-        status, r = self.get_json("/api/toggle", "POST")
-        self.assertTrue(r["enabled"])
-
-    def test_calibrate_stores_normalized_coords(self):
-        self.mouse.set_position(640, 720)  # on a 2560x1440 fake screen
-        status, r = self.get_json("/api/calibrate", "POST")
+        self.assertIn(b"ACCEPT MATCH", page)
+        self.backend.target = Target(123, 960, 450)
+        self.assertFalse(sample(self.gate)["can_accept"])
+        event = sample(self.gate)["event_id"]
+        status, body = self.request("POST", "/api/accept", "test-key",
+                                    json.dumps({"event_id": event}))
         self.assertEqual(status, 200)
-        self.assertEqual(r["normalized"], {"x": 0.25, "y": 0.5})
-        self.assertEqual(r["cursor"], [640, 720])
-        # subsequent accept uses the calibrated point
-        self.get_json("/api/accept", "POST")
-        self.assertEqual(self.mouse.clicks, [(640, 720)])
+        self.assertTrue(json.loads(body)["ok"])
+        self.assertEqual(self.backend.clicks, [self.backend.target])
+        self.assertEqual(self.request("POST", "/api/accept", "test-key",
+                                      json.dumps({"event_id": event}))[0], 409)
 
-    def test_pos_endpoint(self):
-        self.mouse.set_position(100, 200)
-        status, r = self.get_json("/api/pos")
-        self.assertEqual(status, 200)
-        self.assertEqual(r["cursor"], [100, 200])
-        self.assertEqual(r["normalized"], [round(100 / 2560, 4), round(200 / 1440, 4)])
-
-    def test_unknown_route_404(self):
-        status, _ = self.get_json("/nope")
-        self.assertEqual(status, 404)
-
-
-class TestConfigLoad(unittest.TestCase):
-    def test_default_config_created_on_first_run(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = Path(tmp) / "config.json"
-            state = AppState(DryRunMouse(), config_path=cfg, dry_run=True)
-            self.assertTrue(cfg.exists())
-            self.assertEqual(state.config["accept"], {"x": 0.5, "y": 0.61})
-
-    def test_existing_config_is_respected(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = Path(tmp) / "config.json"
-            cfg.write_text(json.dumps({"accept": {"x": 0.42, "y": 0.77}, "enabled": False}))
-            state = AppState(DryRunMouse(1000, 1000), config_path=cfg, dry_run=True)
-            self.assertEqual(state.accept_pixels(), (420, 770))
-            self.assertFalse(state.enabled)
+    def test_click_without_ready_state_and_invalid_body_are_rejected(self):
+        self.assertEqual(self.request("POST", "/api/accept", "test-key", "{}")[0], 400)
+        self.assertEqual(self.request("POST", "/api/accept", "test-key",
+                                      '{"event_id":1}')[0], 409)
+        self.assertEqual(self.backend.clicks, [])
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    unittest.main()
