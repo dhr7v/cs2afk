@@ -1,4 +1,4 @@
-# cs2afk
+# CS2AFK [in dev]
 
 An experimental phone button for accepting CS2 matches over a trusted local
 network. It uses no injection, game-memory access, screen sharing or Python
