@@ -156,7 +156,7 @@ PAGE = """<!DOCTYPE html>
 <div id="pill" class="pill off">CONNECTING</div>
 <div id="alert" role="status" aria-live="polite">Connecting...</div>
 <button id="accept" disabled>ACCEPT MATCH</button>
-<div class="row"><button class="btn" id="sound">Enable sound</button></div>
+<div class="row"><button class="btn" id="sound">Enable alerts and keep screen on</button></div>
 <div class="card">Keep this page open, your phone awake and CS2 in the foreground.
 The app samples part of the screen locally; images are not sent or saved.
 Detection is approximate and a click does not confirm acceptance.</div>
@@ -177,6 +177,11 @@ let posting = false;
 let hasAccepted = false;
 let dryRunResult = false;
 let message = '';
+let alertTimer = null;
+let dismissedEvent = '';
+let wakeLock = null;
+let wakeRequested = false;
+let wakePending = false;
 
 function beep() {
   if (!audio || audio.state !== 'running') return;
@@ -187,14 +192,38 @@ function beep() {
   osc.start();
   osc.stop(audio.currentTime + 0.5);
 }
+function stopAlert() {
+  if (alertTimer !== null) clearInterval(alertTimer);
+  alertTimer = null;
+}
+function notify(title, body) {
+  try {
+    if ('Notification' in window && Notification.permission === 'granted')
+      new Notification(title, {body});
+  } catch (e) { /* Notifications are not supported in every browser. */ }
+}
+async function keepAwake() {
+  if (!wakeRequested || wakePending || document.visibilityState !== 'visible' ||
+      !('wakeLock' in navigator) || (wakeLock && !wakeLock.released)) return;
+  wakePending = true;
+  try { wakeLock = await navigator.wakeLock.request('screen'); }
+  catch (e) { /* Wake lock is best effort. */ }
+  finally { wakePending = false; }
+}
+document.addEventListener('visibilitychange', keepAwake);
 $('sound').onclick = async () => {
+  wakeRequested = true;
+  keepAwake();
+  if ('Notification' in window && Notification.permission === 'default') {
+    try { Notification.requestPermission().catch(() => {}); } catch (e) {}
+  }
   try {
     const Audio = window.AudioContext || window.webkitAudioContext;
     if (!Audio) throw new Error('Audio is not supported');
     audio = audio || new Audio();
     await audio.resume();
     if (audio.state !== 'running') throw new Error('Audio is blocked');
-    $('sound').textContent = 'Sound enabled';
+    $('sound').textContent = 'Alerts enabled';
     beep();
   } catch (e) { $('info').textContent = 'Could not enable sound: ' + e.message; }
 };
@@ -213,6 +242,8 @@ async function request(path, options = {}) {
 
 $('accept').onclick = async () => {
   if (posting || currentEvent === null) return;
+  dismissedEvent = seenEvent;
+  stopAlert();
   posting = true;
   $('accept').disabled = true;
   try {
@@ -223,6 +254,7 @@ $('accept').onclick = async () => {
     message = result.dry_run
       ? 'Dry run: no click sent.' : 'Click sent. CS2 acceptance is not confirmed.';
     $('info').textContent = message;
+    notify('Accept match', message);
   } catch (e) { message = e.message; $('info').textContent = message; }
   finally { posting = false; }
 };
@@ -237,9 +269,14 @@ async function refresh() {
       seenEvent = eventKey;
       hasAccepted = false;
       message = '';
-      beep();
+      stopAlert();
+      notify('Possible match found!', 'Open CS2AFK and tap ACCEPT MATCH.');
       if (navigator.vibrate) navigator.vibrate([300, 150, 300]);
     }
+    if (s.can_accept && eventKey !== dismissedEvent && alertTimer === null) {
+      beep();
+      alertTimer = setInterval(beep, 1000);
+    } else if (!s.can_accept) stopAlert();
     currentEvent = s.can_accept ? s.event_id : null;
     $('accept').disabled = !s.can_accept || posting;
     $('alert').className = s.can_accept ? 'found' : '';
@@ -251,6 +288,7 @@ async function refresh() {
     else if (!posting) $('info').textContent = message || (s.dry_run
       ? 'Dry run: no clicks will be sent.' : 'CS2 must be visible and in the foreground.');
   } catch (e) {
+    stopAlert();
     currentEvent = null;
     $('accept').disabled = true;
     $('pill').textContent = 'DISCONNECTED';

@@ -9,9 +9,10 @@ crash dumps.
 ## Setup
 
 1. Install Python 3 on the Windows gaming PC.
-2. Download the repository and run `run.bat`. It installs the `qrcode` and
-   `cryptography` Python packages on first run. Alternatively, run
-   `python -m pip install -r requirements.txt` once, then `python cs2afk.py`. For isolated packages, read "Isolated Python Packages" below.
+2. Download the repository and run `run.bat`. It creates a `venv` virtual
+   environment and installs the dependencies there on first run. Approve the
+   Windows UAC prompt: administrator permission may be needed to send clicks
+   to CS2. For manual installation, see "Isolated Python Packages" below.
 3. On your phone, connected to the same trusted Wi-Fi, scan the QR code shown
    on the PC, or open the **full URL** printed on the PC, including the part
    after `#`. Allow Python through the Windows firewall on private networks
@@ -24,9 +25,11 @@ crash dumps.
 4. Close the QR window and return focus to CS2. Keep it visible and in the
    foreground. Windowed fullscreen / borderless mode is recommended:
    exclusive fullscreen or overlays may prevent capture.[works on my machine:3]
-5. Tap **Enable sound**, keep the phone page open and awake, and queue. When
-   the app detects a candidate button, it attempts to sound/vibrate and
-   enables **ACCEPT MATCH**. Tap it to send one mouse click.
+5. Tap **Enable alerts and keep screen on**, allow notifications if prompted,
+   keep the phone page open, and queue. When the app detects a candidate
+   button, it attempts a browser notification, repeating sound and vibration,
+   and enables **ACCEPT MATCH**. Tap it to stop the sound and send one mouse
+   click. A result notification reports whether a click was sent.
 
 No Steam launch options or calibration are required. The button location is
 estimated from the current CS2 window, not a fixed desktop resolution. Close
@@ -36,16 +39,18 @@ use the newly printed URL after restarting.
 
 ### Isolated Python Packages
 
-To install dependencies without polluting your global system packages, you can use virtualenv to create an isolated environment, like so:
+The launcher creates and uses `venv` automatically. To set it up manually:
 
-```
-# install packages (isolated)
-python -m pip install virtualenv
-virtualenv venv
+```bat
+python -m venv venv
 .\venv\Scripts\activate
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 python cs2afk.py
 ```
+
+For manual startup, run the terminal as administrator if CS2 needs elevated
+input. You can alternatively install the requirements globally and run
+`python cs2afk.py` without a virtual environment.
 
 ## How it works
 
@@ -65,9 +70,12 @@ A successful response means Windows received the click input, **not** that CS2
 accepted the match. Do not assume this use is permitted by any particular
 anti-cheat policy.
 
-The phone browser can suspend the page, block audio/vibration, or lose Wi-Fi.
-Alerts are not reliable when the phone is locked, the tab is backgrounded,
-or the page is closed. Keep CS2 in the foreground and visible on the PC.
+The page requests a screen wake lock while visible, but browser support,
+permissions and power-saving settings vary. Notifications may also be
+unavailable or blocked, especially on mobile browsers. The phone browser can
+suspend the page, block audio/vibration, or lose Wi-Fi. Alerts are not reliable
+when the phone is locked, the tab is backgrounded, or the page is closed.
+Keep the page visible and CS2 in the foreground on the PC.
 
 ## Safety and development
 
