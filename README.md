@@ -9,7 +9,7 @@ crash dumps.
 <img width="318" height="580" alt="Screenshot_20261211-204406_Firefox~2" src="https://github.com/user-attachments/assets/4fe38fea-0c84-4980-9338-73e03929321e" />
 <img width="318" height="581" alt="Screenshot_20261211-204656_Firefox~2" src="https://github.com/user-attachments/assets/57394227-5d8d-4f78-b88e-341e35fffc7b" />
 
-<img width="454" height="458" alt="image" src="https://github.com/user-attachments/assets/d71856d9-77c3-4290-8ae3-f049643df1be" />
+<!-- <img width="454" height="458" alt="image" src="https://github.com/user-attachments/assets/d71856d9-77c3-4290-8ae3-f049643df1be" /> -->
 
 ## Setup
 
