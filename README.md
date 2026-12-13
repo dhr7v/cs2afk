@@ -1,52 +1,146 @@
-# CS2AFK [WIP]
+<div align="center">
 
-Mobile interface that lives in the Windows taskbar for accepting CS2 matches over a trusted local
-network. It uses NO injection, game-memory access or screen sharing.
-The app samples part of the screen **locally in memory**; it does
-not save or transmit images. The operating system may page memory or create
-crash dumps.
+# 🎮 CS2AFK
 
-<img width="318" height="580" alt="Screenshot_20261211-204406_Firefox~2" src="https://github.com/user-attachments/assets/4fe38fea-0c84-4980-9338-73e03929321e" />
-<img width="318" height="581" alt="Screenshot_20261211-204656_Firefox~2" src="https://github.com/user-attachments/assets/57394227-5d8d-4f78-b88e-341e35fffc7b" />
+**Accept your CS2 match from your phone, over your own Wi-Fi.**
+
+![Status](https://img.shields.io/badge/status-WIP-orange)
+![Python](https://img.shields.io/badge/python-3.11%2B-blue)
+![Platform](https://img.shields.io/badge/platform-Windows-0078D6)
+![Network](https://img.shields.io/badge/network-local%20only-success)
+
+[Quick start](#-quick-start) · [Troubleshooting](#-troubleshooting) · [How it works](#-how-it-works) · [Security](#-security-and-privacy) · [Progress](#-progress)
+
+<img width="300" alt="CS2AFK phone interface, first screen" src="https://github.com/user-attachments/assets/4fe38fea-0c84-4980-9338-73e03929321e" />
+<img width="300" alt="CS2AFK phone interface, second screen" src="https://github.com/user-attachments/assets/57394227-5d8d-4f78-b88e-341e35fffc7b" />
 
 <!-- <img width="454" height="458" alt="image" src="https://github.com/user-attachments/assets/d71856d9-77c3-4290-8ae3-f049643df1be" /> -->
 
-## Setup
+</div>
 
-1. Install Python 3.11 or newer on the Windows gaming PC.
-2. Download the repository and run `run.bat`.
-   It creates a `venv` virtual environment and installs the dependencies on first run.
-   Approve the Windows UAC prompt: administrator permission may be needed to send clicks
-   to CS2. For manual installation, see "Isolated Python Packages" below.
-3. On your phone, connected to the same trusted Wi-Fi, scan the QR code shown
-   on the PC, or open the **full URL** printed on the PC, including the part
-   after `#`. Allow Python through the Windows firewall on private networks
-   if prompted. The QR code is generated locally.
-   The phone will warn that the HTTPS certificate is self-signed. Compare the
-   certificate's SHA-256 fingerprint in the phone's certificate details with
-   the one shown on the PC before accepting the warning. A new certificate and
-   fingerprint are generated each time the app starts. If your phone does not
-   let you inspect the fingerprint, you cannot verify the server this way. TL;DR accept risk and continue :3
-4. Minimize or close the QR window to keep cs2afk running in the Windows
-   system tray, then return focus to CS2. Click the tray icon to show the
-   QR code again; right-click it for **Show** and **Quit**. The icon may be
-   in the hidden-icons area. Keep CS2 visible and in the
-   foreground. Windowed fullscreen / borderless mode is recommended:
-   exclusive fullscreen or overlays may prevent capture.[works on my machine:3]
-5. Tap **Enable alerts and keep screen on**, allow notifications if prompted,
-   keep the phone page open, and queue. When the app detects a candidate
-   button, it attempts a browser notification, repeating sound and vibration,
-   and enables **ACCEPT MATCH**. Tap it to stop the sound and send one mouse
-   click. A result notification reports whether a click was sent.
+CS2AFK is a mobile interface for a small app that lives in your Windows taskbar.
 
-No Steam launch options or calibration are required. The button location is
-estimated from the current CS2 window, not a fixed desktop resolution. Use
-the tray icon's **Quit** option to stop it. A new access key is generated on
-each start; scan the new code or use the newly printed URL after restarting.
+- ✅ No injection
+- ✅ No game-memory access
+- ✅ No screen sharing
+- ✅ No Steam launch options or calibration
 
-### Isolated Python Packages
+---
 
-The launcher creates and uses `venv` automatically. To set it up manually:
+## 🚀 Quick start
+
+**You need:** a Windows gaming PC with Python 3.11+, and a phone on the same trusted Wi-Fi.
+
+1. **Download** this repository.
+2. **Run** `run.bat` and approve the Windows UAC prompt. The first run sets everything up for you.
+3. **Scan** the QR code with your phone. Your phone will warn you about the certificate ([check the fingerprint](#-security-and-privacy), or accept the risk and continue :3).
+4. **Tap** **Enable alerts and keep screen on**, then allow notifications.
+5. **Minimize** the QR window, switch back to CS2 and queue.
+
+When a match is found, your phone alerts you. Tap **ACCEPT MATCH** and you're in.
+
+> [!IMPORTANT]
+> Keep **CS2 visible and in the foreground** on the PC, and keep the **phone page open and visible**. Windowed fullscreen / borderless is recommended [works on my machine :3]
+
+### System tray controls
+
+| Action | Result |
+| --- | --- |
+| Minimize or close the QR window | CS2AFK keeps running in the tray |
+| Click the tray icon | Shows the QR code again |
+| Right-click → **Show** / **Quit** | Reopens the window or stops the app |
+
+The icon may be in the hidden-icons area.
+
+---
+
+## 🩹 Troubleshooting
+
+| Problem | Try this |
+| --- | --- |
+| Phone can't connect | Use the same Wi-Fi, and allow Python through the Windows firewall on **private** networks |
+| URL doesn't work | Open the **full** URL, including the part after `#` |
+| Old link stopped working | A new key is generated on every start, so scan the new code |
+| Button isn't detected | Keep CS2 in the foreground, use borderless mode and close overlays |
+| Click doesn't reach CS2 | Run as administrator (approve the UAC prompt) |
+| No alerts on the phone | Tap **Enable alerts**, keep the page visible and the phone unlocked |
+| QR window won't open | Use the URL printed on the PC |
+
+---
+
+## 🔍 How it works
+
+```mermaid
+flowchart LR
+    A[📱 Phone connected] --> B[🖥️ PC samples the CS2 window]
+    B --> C{Green button seen<br/>twice in a row?}
+    C -- No --> B
+    C -- Yes --> D[🔔 Phone alerts you]
+    D --> E[👆 Tap ACCEPT MATCH]
+    E --> F[✔️ PC re-checks, then clicks once]
+```
+
+- While a phone is connected, the server samples a central part of the foreground CS2 window, at most about once per second.
+- It looks for a centered green rectangle that roughly matches the size and color of the Accept button. The location is estimated from the current window, not a fixed resolution.
+- The alert includes a browser notification, repeating sound and vibration. Tapping **ACCEPT MATCH** stops the sound.
+- Before clicking, it samples again and checks that the same window is still in the foreground and owns the target.
+- It sends at most **one click** per detected appearance, then tells your phone whether the click was sent.
+
+### ⚠️ Limitations
+
+> [!WARNING]
+> **Detection is a best guess, not a guarantee.** Don't rely on this app when a wrong click would matter. Don't assume any anti-cheat policy permits it.
+
+- Another green shape could be mistaken for the button.
+- A CS2 update, display setting, overlay or capture failure could stop detection.
+- There is a small race between the final check and the click.
+- "Success" means Windows received the click, **not** that CS2 accepted the match.
+- Phone browsers can suspend the page, block sound or vibration, block notifications or lose Wi-Fi. Screen wake lock support also varies.
+- Alerts are unreliable if the phone is locked, the tab is in the background or the page is closed.
+
+---
+
+## 🔒 Security and privacy
+
+| | |
+| --- | --- |
+| 🖼️ **Screen data** | Sampled in memory on the PC. Images are not saved or sent. The OS may still page memory or create crash dumps. |
+| 🔑 **Access key** | The URL and QR code contain a secret. **Anyone who has it can press the button.** It changes on every start. |
+| 🔐 **Encryption** | HTTPS with a self-signed certificate that changes on every start. |
+| 🏠 **Network** | Trusted LAN only. Never expose it to the internet or share the URL or QR code. |
+
+<details>
+<summary><b>Verifying the certificate fingerprint</b></summary>
+
+<br/>
+
+1. On your phone, open the certificate details from the browser warning.
+2. Compare its **SHA-256 fingerprint** with the one shown on the PC.
+3. Accept the warning only if they match.
+
+If you skip this check, someone on the network could impersonate the server. Some mobile browsers don't let you inspect the fingerprint or add an exception. If yours can't show it, you can't verify the server this way.
+
+</details>
+
+<details>
+<summary><b>Temporary files</b></summary>
+
+<br/>
+
+The private key is briefly written to a temporary directory to configure TLS, then deleted. A crash can leave temporary files behind.
+
+</details>
+
+---
+
+## 🧰 Advanced usage and development
+
+<details>
+<summary><b>Manual installation</b></summary>
+
+<br/>
+
+`run.bat` does this for you, but you can also run:
 
 ```bat
 python -m venv venv
@@ -55,62 +149,52 @@ python -m pip install -r requirements.txt
 python cs2afk.py
 ```
 
-For manual startup, run the terminal as administrator if CS2 needs elevated
-input. You can alternatively install the requirements globally and run
-`python cs2afk.py` without a virtual environment. Manual terminal launches keep
-the terminal visible and also support Ctrl+C. If the tray cannot start, the
-console remains available and closing the QR window does not stop the server.
+- Run the terminal as administrator if CS2 needs elevated input.
+- You can skip the virtual environment and install the requirements globally.
+- Manual launches keep the terminal visible and support `Ctrl+C`.
+- If the tray can't start, the console stays available, and closing the QR window doesn't stop the server.
 
-## How it works
+</details>
 
-While a phone is connected and polling, the server samples a central part of
-the foreground CS2 window at most about once per second. It looks for a
-centered green rectangle matching the approximate size and color of the
-Accept button. The button must appear in two consecutive samples. On tap,
-the server samples again, checks the same window is still in the foreground
-and that the target belongs to that window, and sends at most one click per
-detected appearance. Pixel buffers are temporary and stay on the PC.
+<details>
+<summary><b>Command-line options</b></summary>
 
-**Detection is heuristic, not a guarantee.** Another green shape could be
-mistaken for the button; a CS2 update, display setting, overlay or capture
-failure could prevent detection. There remains a small race between checking
-and clicking. Do not rely on this app when an incorrect click would matter.
-A successful response means Windows received the click input, **not** that CS2
-accepted the match. Do not assume this use is permitted by any particular
-anti-cheat policy.
+<br/>
 
-The page requests a screen wake lock while visible, but browser support,
-permissions and power-saving settings vary. Notifications may also be
-unavailable or blocked, especially on mobile browsers. The phone browser can
-suspend the page, block audio/vibration, or lose Wi-Fi. Alerts are not reliable
-when the phone is locked, the tab is backgrounded, or the page is closed.
-Keep the page visible and CS2 in the foreground on the PC.
+| Option | Purpose |
+| --- | --- |
+| `--dry-run` | Test detection without sending clicks |
+| `--host` | Override the listen address |
+| `--port` | Override the port (default `8777`) |
 
-## Safety and development
+</details>
 
-The phone URL and QR code contain a per-run secret. Anyone with it can control
-the button. HTTPS encrypts traffic, but the self-signed certificate is not
-automatically trusted: dismissing its warning without verifying the
-fingerprint leaves you vulnerable to impersonation. Some mobile browsers may
-not allow a self-signed certificate exception or fingerprint inspection.
-Use only a trusted LAN; do not expose the server to the internet or share the
-URL or QR code. The certificate and secret change on restart. The private key
-is briefly written to a temporary directory to configure TLS, then deleted; a
-crash can leave temporary files behind. If the QR window cannot open, the
-printed URL still works.
+<details>
+<summary><b>Running tests</b></summary>
 
-Run `python cs2afk.py --dry-run` to test detection without sending clicks.
-`--host` and `--port` override the listen address and port (default 8777).
-`python -m unittest -v` runs the matcher and API tests using synthetic images
-and a fake mouse. The Windows capture and live CS2 behavior still require
-testing on a gaming PC.
+<br/>
 
-## Progress
-- Authentication and Authorization [basic encrpytion added, local network only]
-- Reduce resource use [WIP]
-- Heuristic Revamp [Planned experiments]
-- Two way updates for successful click [Planned, low stakes]
-- Taskbar minimization [done]
-- Clear quit flow [done]
-- Alerts and notifications [done]
-- Keep screen on [done]
+```bat
+python -m unittest -v
+```
+
+This runs the matcher and API tests with synthetic images and a fake mouse. Windows capture and live CS2 behavior still need testing on a gaming PC.
+
+</details>
+
+---
+
+## 📈 Progress
+
+| Status | Feature | Notes |
+| :---: | --- | --- |
+| ✅ | Alerts and notifications | Done |
+| ✅ | Keep screen on | Done |
+| ✅ | Taskbar minimization | Done |
+| ✅ | Clear quit flow | Done |
+| 🟡 | Authentication and authorization | Basic encryption added, local network only |
+| 🚧 | Reduce resource use | Work in progress |
+| 🧪 | Heuristic revamp | Experiments planned |
+| 📋 | Two-way updates for successful click | Planned, low stakes |
+
+**Key:** ✅ done · 🟡 basic version · 🚧 in progress · 🧪 to experiment · 📋 planned
