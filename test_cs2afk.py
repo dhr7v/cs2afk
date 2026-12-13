@@ -5,12 +5,14 @@ import http.client
 import hashlib
 import json
 import ssl
+import sys
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
-from cs2afk import Handler, MAX_SAMPLE_AGE, VisualGate, lan_urls, show_phone_qr
+from cs2afk import Handler, MAX_SAMPLE_AGE, VisualGate, lan_urls, serve, show_phone_qr
 from local_tls import create_server_context
 from windows_capture import Target, WindowsCapture, find_button
 
@@ -225,6 +227,74 @@ class PhoneLinkTests(unittest.TestCase):
         qr.make.assert_called_once_with(fit=True)
         self.assertEqual(canvas_class.return_value.create_rectangle.call_count, 2)
         root_class.return_value.destroy.assert_called_once()
+
+    def test_windows_tray_hides_restores_and_quits(self):
+        items = {}
+        tray = MagicMock()
+        pystray = MagicMock()
+        pystray.Icon.return_value = tray
+        pystray.MenuItem.side_effect = lambda name, callback, **kwargs: items.setdefault(
+            name, (callback, kwargs))
+        tray.run_detached.side_effect = lambda setup: setup(tray)
+        pil = MagicMock()
+        user32 = MagicMock()
+        kernel32 = MagicMock()
+
+        with patch.dict(sys.modules, {"pystray": pystray, "PIL": pil}), \
+             patch("cs2afk.sys.platform", "win32"), \
+             patch("ctypes.windll", SimpleNamespace(user32=user32, kernel32=kernel32), create=True), \
+             patch("tkinter.Tk") as root_class, patch("tkinter.Canvas"), patch("tkinter.Label"):
+            root = root_class.return_value
+            root.after_idle.side_effect = lambda callback: callback()
+
+            def mainloop():
+                root.protocol.call_args[0][1]()
+                root.withdraw.assert_called_once()
+                items["Show"][0]()
+                root.after.call_args[0][1]()
+                root.deiconify.assert_called_once()
+                root.state.return_value = "iconic"
+                root.bind.call_args[0][1](SimpleNamespace(widget=root))
+                self.assertEqual(root.withdraw.call_count, 2)
+                items["Quit"][0]()
+                root.after.call_args[0][1]()
+
+            root.mainloop.side_effect = mainloop
+            self.assertTrue(show_phone_qr("https://example/#key", "fingerprint", True))
+
+        self.assertTrue(items["Show"][1]["default"])
+        user32.ShowWindow.assert_called_once_with(kernel32.GetConsoleWindow.return_value, 0)
+        root.quit.assert_called_once()
+        tray.stop.assert_called_once()
+        root.destroy.assert_called_once()
+
+    def test_tray_failure_keeps_console_and_close_falls_back(self):
+        pystray = MagicMock()
+        tray = pystray.Icon.return_value
+        tray.run_detached.side_effect = lambda setup: setup(tray)
+        type(tray).visible = property(lambda self: False, lambda self, value: (
+            _ for _ in ()).throw(RuntimeError("tray failed")))
+        with patch.dict(sys.modules, {"pystray": pystray, "PIL": MagicMock()}), \
+             patch("cs2afk.sys.platform", "win32"), patch("tkinter.Tk") as root_class, \
+             patch("tkinter.Canvas"), patch("tkinter.Label"):
+            root = root_class.return_value
+            root.mainloop.side_effect = lambda: root.protocol.call_args[0][1]()
+            self.assertFalse(show_phone_qr("https://example/#key", "fingerprint", True))
+        root.quit.assert_called_once()
+        tray.stop.assert_called_once()
+
+    def test_tray_quit_stops_server(self):
+        with patch("cs2afk.ThreadingHTTPServer") as server_class, \
+             patch("cs2afk.threading.Thread") as thread_class, \
+             patch("cs2afk.lan_urls", return_value=(["https://example"], "https://example")), \
+             patch("cs2afk.create_server_context", return_value=(MagicMock(), None, "fingerprint")), \
+             patch("cs2afk.show_phone_qr", return_value=True):
+            server = server_class.return_value
+            server.server_address = ("0.0.0.0", 8777)
+            serve(VisualGate(FakeCapture()), "0.0.0.0", 8777)
+        server.shutdown.assert_called_once()
+        server.server_close.assert_called_once()
+        thread_class.return_value.join.assert_called_once()
 
 
 class HTTPTests(unittest.TestCase):
