@@ -1,7 +1,7 @@
 # CS2AFK [WIP]
 
-An experimental phone button for accepting CS2 matches over a trusted local
-network. It uses no injection, game-memory access or screen sharing.
+Mobile interface that lives in the Windows taskbar for accepting CS2 matches over a trusted local
+network. It uses NO injection, game-memory access or screen sharing.
 The app samples part of the screen **locally in memory**; it does
 not save or transmit images. The operating system may page memory or create
 crash dumps.
@@ -105,8 +105,12 @@ Run `python cs2afk.py --dry-run` to test detection without sending clicks.
 and a fake mouse. The Windows capture and live CS2 behavior still require
 testing on a gaming PC.
 
-## Future Work
-- Authentication and Authorization [basic encrpytion added]
+## Progress
+- Authentication and Authorization [basic encrpytion added, local network only]
 - Reduce resource use [WIP]
-- Heuristic Revamp [Planned]
-- Two way updates for successful click [Planned]
+- Heuristic Revamp [Planned experiments]
+- Two way updates for successful click [Planned, low stakes]
+- Taskbar minimization [done]
+- Clear quit flow [done]
+- Alerts and notifications [done]
+- Keep screen on [done]
