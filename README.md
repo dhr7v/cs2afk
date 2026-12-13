@@ -198,3 +198,5 @@ This runs the matcher and API tests with synthetic images and a fake mouse. Wind
 | 📋 | Two-way updates for successful click | Planned, low stakes |
 
 **Key:** ✅ done · 🟡 basic version · 🚧 in progress · 🧪 to experiment · 📋 planned
+
+AI use Disclaimer : Parts of this experiment were developed in conjunction with Github Copilot, used for integrating boilerplate derived from past projects, implementation, and cleanup.
