@@ -13,7 +13,7 @@ crash dumps.
 
 ## Setup
 
-1. Install Python 3 on the Windows gaming PC.
+1. Install Python 3.11 or newer on the Windows gaming PC.
 2. Download the repository and run `run.bat`.
    It creates a `venv` virtual environment and installs the dependencies on first run.
    Approve the Windows UAC prompt: administrator permission may be needed to send clicks
@@ -27,7 +27,10 @@ crash dumps.
    the one shown on the PC before accepting the warning. A new certificate and
    fingerprint are generated each time the app starts. If your phone does not
    let you inspect the fingerprint, you cannot verify the server this way. TL;DR accept risk and continue :3
-4. Close the QR window and return focus to CS2. Keep it visible and in the
+4. Minimize or close the QR window to keep cs2afk running in the Windows
+   system tray, then return focus to CS2. Click the tray icon to show the
+   QR code again; right-click it for **Show** and **Quit**. The icon may be
+   in the hidden-icons area. Keep CS2 visible and in the
    foreground. Windowed fullscreen / borderless mode is recommended:
    exclusive fullscreen or overlays may prevent capture.[works on my machine:3]
 5. Tap **Enable alerts and keep screen on**, allow notifications if prompted,
@@ -37,10 +40,9 @@ crash dumps.
    click. A result notification reports whether a click was sent.
 
 No Steam launch options or calibration are required. The button location is
-estimated from the current CS2 window, not a fixed desktop resolution. Close
-the console window or press Ctrl+C to stop it. Closing the QR window only hides
-the code. A new access key is generated on each start; scan the new code or
-use the newly printed URL after restarting.
+estimated from the current CS2 window, not a fixed desktop resolution. Use
+the tray icon's **Quit** option to stop it. A new access key is generated on
+each start; scan the new code or use the newly printed URL after restarting.
 
 ### Isolated Python Packages
 
@@ -55,7 +57,9 @@ python cs2afk.py
 
 For manual startup, run the terminal as administrator if CS2 needs elevated
 input. You can alternatively install the requirements globally and run
-`python cs2afk.py` without a virtual environment.
+`python cs2afk.py` without a virtual environment. Manual terminal launches keep
+the terminal visible and also support Ctrl+C. If the tray cannot start, the
+console remains available and closing the QR window does not stop the server.
 
 ## How it works
 
@@ -103,6 +107,6 @@ testing on a gaming PC.
 
 ## Future Work
 - Authentication and Authorization [basic encrpytion added]
-- Reduce resource use and minimize to system tray [WIP]
+- Reduce resource use [WIP]
 - Heuristic Revamp [Planned]
 - Two way updates for successful click [Planned]

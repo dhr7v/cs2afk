@@ -4,6 +4,7 @@
 import argparse
 import ipaddress
 import json
+import queue
 import secrets
 import socket
 import sys
@@ -394,8 +395,8 @@ def lan_urls(port, key, host="0.0.0.0"):
     return urls, phone_url
 
 
-def show_phone_qr(url, fingerprint):
-    """Display a locally generated QR code; closing the window hides it."""
+def show_phone_qr(url, fingerprint, hide_console=False):
+    """Display the QR code. Return True when the user quits from the tray."""
     import tkinter as tk
 
     import qrcode
@@ -408,7 +409,27 @@ def show_phone_qr(url, fingerprint):
     try:
         root = tk.Tk()
         root.title("cs2afk - phone link")
-        root.protocol("WM_DELETE_WINDOW", root.quit)
+        tray = None
+        tray_ready = False
+        tray_pending = False
+        hide_pending = False
+        quitting = False
+        events = queue.Queue()
+
+        def close_window():
+            nonlocal hide_pending
+            if tray_ready:
+                root.withdraw()
+            elif tray_pending:
+                hide_pending = True
+            else:
+                root.quit()
+
+        def minimized(event):
+            if event.widget is root and tray_ready:
+                root.after_idle(lambda: root.withdraw() if root.state() == "iconic" else None)
+
+        root.protocol("WM_DELETE_WINDOW", close_window)
         try:
             tk.Label(root, text="Scan with your phone on the same Wi-Fi").pack(padx=16, pady=10)
             canvas = tk.Canvas(root, width=len(matrix) * scale, height=len(matrix) * scale,
@@ -422,20 +443,89 @@ def show_phone_qr(url, fingerprint):
             tk.Label(root, text=url, wraplength=420).pack(padx=16, pady=10)
             tk.Label(root, text="Certificate SHA-256 (verify on your phone):").pack(padx=16)
             tk.Label(root, text=fingerprint, wraplength=420).pack(padx=16, pady=(0, 10))
-            tk.Label(root, text="Close this window and return focus to CS2.").pack(padx=16, pady=(0, 10))
+            if sys.platform == "win32":
+                tk.Label(root, text="Minimize or close to keep running in the system tray.\n"
+                         "Click the tray icon to show this window; right-click to quit.").pack(
+                             padx=16, pady=(0, 10))
+                try:
+                    import pystray
+                    from PIL import Image, ImageDraw
+
+                    image = Image.new("RGB", (64, 64), "#10151c")
+                    draw = ImageDraw.Draw(image)
+                    draw.rectangle((8, 8, 55, 55), outline="#5ee08a", width=4)
+                    draw.text((15, 23), "CS2", fill="#5ee08a")
+                    tray = pystray.Icon(
+                        "cs2afk", image, "cs2afk",
+                        pystray.Menu(
+                            pystray.MenuItem("Show", lambda: events.put("show"), default=True),
+                            pystray.MenuItem("Quit", lambda: events.put("quit")),
+                        ),
+                    )
+
+                    def setup(icon):
+                        try:
+                            icon.visible = True
+                            events.put("ready")
+                        except Exception as exc:
+                            events.put(("error", str(exc)))
+
+                    tray.run_detached(setup)
+                    tray_pending = True
+                    root.bind("<Unmap>", minimized)
+                except (ImportError, OSError, RuntimeError) as exc:
+                    print(f"[!] System tray unavailable: {exc}. Use Ctrl+C to stop.",
+                          file=sys.stderr)
+            else:
+                tk.Label(root, text="Close this window and return focus to CS2.").pack(
+                    padx=16, pady=(0, 10))
             # Keep Python responsive to Ctrl+C while Tk's event loop is active.
             def tick():
+                nonlocal tray_ready, tray_pending, quitting
+                while True:
+                    try:
+                        event = events.get_nowait()
+                    except queue.Empty:
+                        break
+                    if event == "ready":
+                        tray_ready = True
+                        tray_pending = False
+                        if hide_pending:
+                            root.withdraw()
+                        if hide_console:
+                            import ctypes
+                            from ctypes import wintypes
+
+                            ctypes.windll.kernel32.GetConsoleWindow.restype = wintypes.HWND
+                            ctypes.windll.user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+                            ctypes.windll.user32.ShowWindow(
+                                ctypes.windll.kernel32.GetConsoleWindow(), 0)
+                    elif event == "show":
+                        root.deiconify()
+                        root.lift()
+                        root.focus_force()
+                    elif event == "quit":
+                        quitting = True
+                        root.quit()
+                        return
+                    elif isinstance(event, tuple) and event[0] == "error":
+                        tray_pending = False
+                        print(f"[!] System tray unavailable: {event[1]}. Use Ctrl+C to stop.",
+                              file=sys.stderr)
                 root.after(200, tick)
 
             tick()
             root.mainloop()
+            return quitting
         finally:
+            if tray is not None:
+                tray.stop()
             root.destroy()
     except tk.TclError as exc:
         raise RuntimeError(str(exc)) from exc
 
 
-def serve(gate, host, port):
+def serve(gate, host, port, hide_console=False):
     Handler.gate = gate
     Handler.key = secrets.token_urlsafe(16)
     httpd = ThreadingHTTPServer((host, port), Handler)
@@ -456,7 +546,8 @@ def serve(gate, host, port):
         try:
             if phone_url:
                 try:
-                    show_phone_qr(phone_url, fingerprint)
+                    if show_phone_qr(phone_url, fingerprint, hide_console):
+                        return
                 except (ImportError, RuntimeError) as exc:
                     print(f"[!] QR window unavailable: {exc}. Use the printed URL.", file=sys.stderr)
             server_thread.join()
@@ -472,10 +563,11 @@ def main():
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--dry-run", action="store_true", help="detect without clicking")
+    parser.add_argument("--hide-console", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     backend = WindowsCapture(args.dry_run) if sys.platform == "win32" else UnavailableCapture()
     try:
-        serve(VisualGate(backend), args.host, args.port)
+        serve(VisualGate(backend), args.host, args.port, args.hide_console)
     except KeyboardInterrupt:
         print("\nbye")
     except ImportError as exc:
