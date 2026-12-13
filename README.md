@@ -1,4 +1,4 @@
-# CS2AFK [in dev]
+# CS2AFK [WIP]
 
 An experimental phone button for accepting CS2 matches over a trusted local
 network. It uses no injection, game-memory access or screen sharing.
@@ -14,9 +14,9 @@ crash dumps.
 ## Setup
 
 1. Install Python 3 on the Windows gaming PC.
-2. Download the repository and run `run.bat`. It creates a `venv` virtual
-   environment and installs the dependencies there on first run. Approve the
-   Windows UAC prompt: administrator permission may be needed to send clicks
+2. Download the repository and run `run.bat`.
+   It creates a `venv` virtual environment and installs the dependencies on first run.
+   Approve the Windows UAC prompt: administrator permission may be needed to send clicks
    to CS2. For manual installation, see "Isolated Python Packages" below.
 3. On your phone, connected to the same trusted Wi-Fi, scan the QR code shown
    on the PC, or open the **full URL** printed on the PC, including the part
@@ -102,7 +102,7 @@ and a fake mouse. The Windows capture and live CS2 behavior still require
 testing on a gaming PC.
 
 ## Future Work
-- Authentication and Authorization
-- Reduce resource use and persistence
-- Heruristic Revamp
-- Two way updates for successful click
+- Authentication and Authorization [basic encrpytion added]
+- Reduce resource use and minimize to system tray [WIP]
+- Heuristic Revamp [Planned]
+- Two way updates for successful click [Planned]
