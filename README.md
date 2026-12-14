@@ -29,10 +29,10 @@ CS2AFK is a mobile interface for a small app that lives in your Windows taskbar.
 
 ## 🚀 Quick start
 
-**You need:** a Windows gaming PC with Python 3.11+, and a phone on the same trusted Wi-Fi.
+**You need:** a 64-bit Windows gaming PC and a phone on the same trusted Wi-Fi. The release includes Python and all dependencies; you do not need to install Python or pip.
 
-1. **Download** this repository.
-2. **Run** `run.bat` and approve the Windows UAC prompt. The first run sets everything up for you.
+1. **Download** `cs2afk-setup-x64.exe` from [Releases](../../releases) and install it. Alternatively, extract the portable `cs2afk-windows-x64.zip`.
+2. **Run** CS2AFK from the Start menu, or run `run.bat` from the extracted folder, and approve the Windows UAC prompt.
 3. **Scan** the QR code with your phone. Your phone will warn you about the certificate ([check the fingerprint](#-security-and-privacy), or accept the risk and continue :3).
 4. **Tap** **Enable alerts and keep screen on**, then allow notifications.
 5. **Minimize** the QR window, switch back to CS2 and queue.
@@ -58,7 +58,7 @@ The icon may be in the hidden-icons area.
 
 | Problem | Try this |
 | --- | --- |
-| Phone can't connect | Use the same Wi-Fi, and allow Python through the Windows firewall on **private** networks |
+| Phone can't connect | Use the same Wi-Fi, and allow CS2AFK through the Windows firewall on **private** networks |
 | URL doesn't work | Open the **full** URL, including the part after `#` |
 | Old link stopped working | A new key is generated on every start, so scan the new code |
 | Button isn't detected | Keep CS2 in the foreground, use borderless mode and close overlays |
@@ -140,7 +140,7 @@ The private key is briefly written to a temporary directory to configure TLS, th
 
 <br/>
 
-`run.bat` does this for you, but you can also run:
+For running from a source checkout, install Python 3.11 or newer. `run.bat` creates a virtual environment and installs the requirements, or you can run:
 
 ```bat
 python -m venv venv
@@ -153,6 +153,18 @@ python cs2afk.py
 - You can skip the virtual environment and install the requirements globally.
 - Manual launches keep the terminal visible and support `Ctrl+C`.
 - If the tray can't start, the console stays available, and closing the QR window doesn't stop the server.
+- If an old virtual environment uses an unsupported Python version, delete `venv` and run `run.bat` again with Python 3.11 or newer.
+
+</details>
+
+<details>
+<summary><b>Building a Windows release</b></summary>
+
+<br/>
+
+The **Windows release** workflow builds an x64 executable with PyInstaller, then packages it with Inno Setup. PyInstaller was chosen over py2exe and cx_Freeze for its single-file bundle and dependency hooks; it includes Python, Tk, and the required libraries. The installer and portable ZIP contain the executable and launcher, not tests or source dependencies.
+
+Run the workflow manually to download the build artifacts without publishing a release. After merging, push a `v`-prefixed tag to build and publish a GitHub pre-release with both packages. The build uses a Windows runner; Windows executables cannot be built on a non-Windows host with PyInstaller.
 
 </details>
 
