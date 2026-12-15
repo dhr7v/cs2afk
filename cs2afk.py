@@ -415,6 +415,9 @@ def show_phone_qr(url, fingerprint, hide_console=False):
         hide_pending = False
         quitting = False
         events = queue.Queue()
+        tray_lock = threading.Lock()
+        tray_setup_finished = False
+        tray_shutting_down = False
 
         def close_window():
             nonlocal hide_pending
@@ -464,11 +467,18 @@ def show_phone_qr(url, fingerprint, hide_console=False):
                     )
 
                     def setup(icon):
+                        nonlocal tray_setup_finished
                         try:
                             icon.visible = True
                             events.put("ready")
                         except Exception as exc:
                             events.put(("error", str(exc)))
+                        finally:
+                            with tray_lock:
+                                tray_setup_finished = True
+                                stop_tray = tray_shutting_down
+                            if stop_tray:
+                                icon.stop()
 
                     tray.run_detached(setup)
                     tray_pending = True
@@ -519,7 +529,11 @@ def show_phone_qr(url, fingerprint, hide_console=False):
             return quitting
         finally:
             if tray is not None:
-                tray.stop()
+                with tray_lock:
+                    tray_shutting_down = True
+                    stop_tray = tray_setup_finished
+                if stop_tray:
+                    tray.stop()
             root.destroy()
     except tk.TclError as exc:
         raise RuntimeError(str(exc)) from exc

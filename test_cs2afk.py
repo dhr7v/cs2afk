@@ -218,8 +218,13 @@ class PhoneLinkTests(unittest.TestCase):
 
     def test_qr_window_encodes_complete_url(self):
         url = "https://192.168.1.23:8777/#key-123"
+        pystray = MagicMock()
+        tray = pystray.Icon.return_value
+        tray.run_detached.side_effect = lambda setup: setup(tray)
         with patch("qrcode.QRCode") as qr_class, patch("tkinter.Tk") as root_class, \
-             patch("tkinter.Canvas") as canvas_class, patch("tkinter.Label"):
+             patch("tkinter.Canvas") as canvas_class, patch("tkinter.Label"), \
+             patch.dict(sys.modules, {"pystray": pystray, "PIL": MagicMock()}), \
+             patch("cs2afk.sys.platform", "win32"):
             qr = qr_class.return_value
             qr.get_matrix.return_value = [[True, False], [False, True]]
             show_phone_qr(url, "fingerprint")
@@ -227,6 +232,7 @@ class PhoneLinkTests(unittest.TestCase):
         qr.make.assert_called_once_with(fit=True)
         self.assertEqual(canvas_class.return_value.create_rectangle.call_count, 2)
         root_class.return_value.destroy.assert_called_once()
+        tray.stop.assert_called_once()
 
     def test_windows_tray_hides_restores_and_quits(self):
         items = {}
@@ -282,6 +288,23 @@ class PhoneLinkTests(unittest.TestCase):
             self.assertFalse(show_phone_qr("https://example/#key", "fingerprint", True))
         root.quit.assert_called_once()
         tray.stop.assert_called_once()
+
+    def test_tray_is_stopped_when_setup_finishes_after_window_closes(self):
+        for fail_setup in (False, True):
+            with self.subTest(fail_setup=fail_setup):
+                pystray = MagicMock()
+                tray = pystray.Icon.return_value
+                if fail_setup:
+                    type(tray).visible = property(lambda self: False, lambda self, value: (
+                        _ for _ in ()).throw(RuntimeError("tray failed")))
+                with patch.dict(sys.modules, {"pystray": pystray, "PIL": MagicMock()}), \
+                     patch("cs2afk.sys.platform", "win32"), patch("tkinter.Tk") as root_class, \
+                     patch("tkinter.Canvas"), patch("tkinter.Label"):
+                    self.assertFalse(show_phone_qr("https://example/#key", "fingerprint", True))
+                    root_class.return_value.destroy.assert_called_once()
+                    tray.stop.assert_not_called()
+                    tray.run_detached.call_args[0][0](tray)
+                tray.stop.assert_called_once()
 
     def test_tray_quit_stops_server(self):
         with patch("cs2afk.ThreadingHTTPServer") as server_class, \
