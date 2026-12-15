@@ -558,13 +558,37 @@ def serve(gate, host, port, hide_console=False):
         httpd.server_close()
 
 
+def check_bundle():
+    """Exercise the runtime components needed by the Windows executable."""
+    import tkinter
+
+    import pystray
+    import qrcode
+    from PIL import Image, ImageDraw
+
+    tkinter.Tcl().eval("info patchlevel")
+    qr = qrcode.QRCode()
+    qr.add_data("cs2afk")
+    qr.make(fit=True)
+    if not qr.get_matrix() or not pystray.Icon:
+        raise RuntimeError("Bundled QR code or tray support is unavailable.")
+    image = Image.new("RGB", (4, 4))
+    ImageDraw.Draw(image).rectangle((0, 0, 3, 3))
+    create_server_context(["https://127.0.0.1/"])
+    print("Bundled runtime check passed.")
+
+
 def main():
     parser = argparse.ArgumentParser(description="CS2 local phone match-accept button")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--dry-run", action="store_true", help="detect without clicking")
     parser.add_argument("--hide-console", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--check-bundle", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.check_bundle:
+        check_bundle()
+        return
     backend = WindowsCapture(args.dry_run) if sys.platform == "win32" else UnavailableCapture()
     try:
         serve(VisualGate(backend), args.host, args.port, args.hide_console)

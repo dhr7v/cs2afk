@@ -21,12 +21,27 @@ jobs:
       - name: Install build dependencies
         run: python -m pip install -r requirements.txt pyinstaller==6.17.0
       - name: Run tests
-        run: python -m unittest -v
+        timeout-minutes: 2
+        run: python -c "import faulthandler, runpy; faulthandler.dump_traceback_later(60, exit=True); runpy.run_module('unittest', run_name='__main__')" -v
       - name: Build executable
+        timeout-minutes: 15
         run: python -m PyInstaller --noconfirm --clean --onefile --hidden-import pystray._win32 --name cs2afk cs2afk.py
       - name: Smoke test executable
+        timeout-minutes: 3
         shell: pwsh
         run: |
+          $env:PYTHONPATH = ''
+          $env:PYTHONHOME = ''
+          $env:VIRTUAL_ENV = ''
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $exe = (Resolve-Path .\dist\cs2afk.exe).Path
+          Push-Location $env:RUNNER_TEMP
+          try {
+            & $exe --check-bundle
+            if ($LASTEXITCODE -ne 0) { throw "Bundled runtime check failed" }
+          } finally {
+            Pop-Location
+          }
           & .\dist\cs2afk.exe --help
           if ($LASTEXITCODE -ne 0) { throw "Executable help failed" }
           $process = Start-Process -FilePath .\dist\cs2afk.exe -ArgumentList '--dry-run --host 127.0.0.1 --port 18777' -PassThru
@@ -53,14 +68,24 @@ jobs:
           Compress-Archive -Path dist/cs2afk.exe,run.bat,README.md -DestinationPath cs2afk-windows-x64.zip
           Copy-Item dist/cs2afk-setup-x64.exe .
       - name: Smoke test installer
+        timeout-minutes: 3
         run: |
           $installDir = Join-Path $env:RUNNER_TEMP 'cs2afk-install'
           $installer = Start-Process -FilePath .\cs2afk-setup-x64.exe -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$installDir`"" -Wait -PassThru
           if ($installer.ExitCode -ne 0 -or -not (Test-Path "$installDir\run.bat") -or -not (Test-Path "$installDir\cs2afk.exe")) {
             throw "Installer smoke test failed"
           }
-          & "$installDir\cs2afk.exe" --help
-          if ($LASTEXITCODE -ne 0) { throw "Installed executable failed" }
+          $env:PYTHONPATH = ''
+          $env:PYTHONHOME = ''
+          $env:VIRTUAL_ENV = ''
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          Push-Location $env:RUNNER_TEMP
+          try {
+            & "$installDir\cs2afk.exe" --check-bundle
+            if ($LASTEXITCODE -ne 0) { throw "Installed runtime check failed" }
+          } finally {
+            Pop-Location
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: cs2afk-windows-x64
