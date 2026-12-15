@@ -12,7 +12,7 @@ from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from cs2afk import Handler, MAX_SAMPLE_AGE, VisualGate, lan_urls, serve, show_phone_qr
+from cs2afk import Handler, MAX_SAMPLE_AGE, VisualGate, check_bundle, lan_urls, serve, show_phone_qr
 from local_tls import create_server_context
 from windows_capture import Target, WindowsCapture, find_button
 
@@ -295,6 +295,20 @@ class PhoneLinkTests(unittest.TestCase):
         server.shutdown.assert_called_once()
         server.server_close.assert_called_once()
         thread_class.return_value.join.assert_called_once()
+
+
+class BundleTests(unittest.TestCase):
+    def test_bundle_check_exercises_components_and_propagates_failures(self):
+        pystray = MagicMock()
+        pil = MagicMock()
+        with patch.dict(sys.modules, {"pystray": pystray, "PIL": pil}), \
+             patch("cs2afk.create_server_context") as create_context:
+            check_bundle()
+            create_context.assert_called_once_with(["https://127.0.0.1/"])
+            pil.Image.new.assert_called_once_with("RGB", (4, 4))
+            create_context.side_effect = RuntimeError("TLS unavailable")
+            with self.assertRaisesRegex(RuntimeError, "TLS unavailable"):
+                check_bundle()
 
 
 class HTTPTests(unittest.TestCase):

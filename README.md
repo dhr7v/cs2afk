@@ -164,6 +164,8 @@ python cs2afk.py
 
 The **Windows release** workflow builds an x64 executable with PyInstaller, then packages it with Inno Setup. PyInstaller was chosen over py2exe and cx_Freeze for its single-file bundle and dependency hooks; it includes Python, Tk, and the required libraries. The installer and portable ZIP contain the executable and launcher, not tests or source dependencies.
 
+The workflow checks the portable and installed executables from outside the checkout with Python removed from `PATH`, exercising the bundled Tcl, QR, tray, image and TLS components. Tests have a watchdog that prints Python thread stacks and fails the step if the process does not exit.
+
 Run the workflow manually to download the build artifacts without publishing a release. After merging, push a `v`-prefixed tag to build and publish a GitHub pre-release with both packages. The build uses a Windows runner; Windows executables cannot be built on a non-Windows host with PyInstaller.
 
 </details>
