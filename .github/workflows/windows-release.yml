@@ -66,6 +66,7 @@ jobs:
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
           if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
           Compress-Archive -Path dist/cs2afk.exe,run.bat,README.md -DestinationPath cs2afk-windows-x64.zip
+          Copy-Item dist/cs2afk.exe .
           Copy-Item dist/cs2afk-setup-x64.exe .
       - name: Smoke test installer
         timeout-minutes: 3
@@ -90,6 +91,7 @@ jobs:
         with:
           name: cs2afk-windows-x64
           path: |
+            cs2afk.exe
             cs2afk-windows-x64.zip
             cs2afk-setup-x64.exe
           if-no-files-found: error
@@ -109,4 +111,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
-        run: gh release create "$RELEASE_TAG" cs2afk-windows-x64.zip cs2afk-setup-x64.exe --verify-tag --prerelease --generate-notes
+        run: gh release create "$RELEASE_TAG" cs2afk.exe cs2afk-windows-x64.zip cs2afk-setup-x64.exe --verify-tag --prerelease --generate-notes
